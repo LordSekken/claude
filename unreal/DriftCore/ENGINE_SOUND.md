@@ -63,6 +63,29 @@ harmonics from firing pulses. It runs in well under 1% of a core and needs no sa
 - `DriftCarPawn.cpp/.h` engine-sound wiring (component creation, `StartSound`, per-frame
   `SetParams`, remote cars with `FromRemote`) is kept and committed with this work.
 
+## AC car import: engine data from the car's own files
+
+When an AC car is imported (`AcCarImporter.import_folder`, used by `export_unreal_car.gd`, and
+`add_suspension_geometry.py`), its engine data goes into the car spec and the engine model:
+
+- `engine.ini [ENGINE_DATA]`: `LIMITER` (redline; 0 falls back to `[DAMAGE] RPM_THRESHOLD` or
+  7500), `MINIMUM` (idle), `LIMITER_HZ`, `INERTIA`; `[TURBO_n]` `MAX_BOOST` / `WASTEGATE` set
+  the turbo flag and boost (stock = target = min(MAX_BOOST, WASTEGATE)).
+- Optional geometry keys, which stock AC files do not carry but some mods add (read from any
+  section): `CYLINDERS` (or `NUM_CYLINDERS` / `CYLINDER_COUNT`), `FIRING_ORDER` ("1-5-3-6-2-4",
+  "18436572", "1 8 4 3 6 5 7 2"), `DISPLACEMENT_L` / `DISPLACEMENT_CC` / `DISPLACEMENT`, and
+  `BORE` / `BORE_MM` + `STROKE` / `STROKE_MM` (displacement = pi/4 x bore^2 x stroke x cylinders).
+- Missing geometry: cylinders come from the car/engine name when it says V8, V6, I6, 2JZ, LS3,
+  rotary, etc., else 4; the firing order is the common order for that cylinder count (4: 1-3-4-2,
+  6: 1-5-3-6-2-4, 8: 1-8-4-3-6-5-7-2, ...); displacement defaults to 2.0 L, as before.
+- `CarSpec` carries `cylinders`, `firing_order`, `displacement_l`, `idle_rpm`, `limiter_rpm`,
+  `turbo` and `boost_stock` / `boost_target`. `FDriftAudioParams::FromVehicle` passes them to
+  `drift::AudioRenderer`, which configures `EngineModel` (firing order, displacement, idle,
+  limiter, turbo) from the car.
+- Encrypted cars (`data.acd` only, no loose `data/engine.ini`): `AcCarImporter` and
+  `UnrealCarExporter.export_car` skip the car and return a note to unpack the data first;
+  `add_suspension_geometry.py` prints SKIP and leaves the JSON untouched.
+
 ## Tests and cost
 
 - `drift_tests`: 291 checks, 0 failed. Engine model checks: firing order 1-3-4-2 (0,2,3,1),

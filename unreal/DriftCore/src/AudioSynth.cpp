@@ -35,6 +35,43 @@ namespace {
 		return X * (27.f + X * X) / (27.f + 9.f * X * X);
 	}
 	inline float ASWrap01(float X) { return X >= 1.f ? X - 1.f : X; }
+
+	bool ASValidFiring(const int* Order, int Cyl) {
+		if (Cyl < 1 || Cyl > kMaxCylinders) return false;
+		bool Seen[kMaxCylinders] = {};
+		for (int I = 0; I < Cyl; ++I) {
+			const int C = Order[I];
+			if (C < 1 || C > Cyl || Seen[C - 1]) return false;
+			Seen[C - 1] = true;
+		}
+		return true;
+	}
+
+	EngineSpec ASSpecFromParams(const AudioParams& P, int Cyl) {
+		EngineSpec S;
+		S.cylinders = Cyl;
+		S.turbo = P.bTurbo;
+		S.displacement_l = static_cast<double>(ASClamp(P.DisplacementL, 0.3f, 10.f));
+		S.idle_rpm = P.IdleRpm > 100.f ? static_cast<double>(P.IdleRpm) : 900.0;
+		S.limiter_rpm = P.LimiterRpm > 500.f ? static_cast<double>(P.LimiterRpm) : 7500.0;
+		if (ASValidFiring(P.FiringOrder, Cyl)) {
+			for (int I = 0; I < kMaxCylinders; ++I) S.firing_order[I] = I < Cyl ? P.FiringOrder[I] : 0;
+		} else if (Cyl == 4) {
+			S.firing_order[0] = 1; S.firing_order[1] = 3; S.firing_order[2] = 4; S.firing_order[3] = 2;
+		} else {
+			for (int I = 0; I < kMaxCylinders; ++I) S.firing_order[I] = I < Cyl ? I + 1 : 0;
+		}
+		return S;
+	}
+
+	bool ASSameSpec(const EngineSpec& A, const EngineSpec& B) {
+		if (A.cylinders != B.cylinders || A.turbo != B.turbo || std::fabs(A.displacement_l - B.displacement_l) > 1e-4 ||
+		    std::fabs(A.idle_rpm - B.idle_rpm) > 0.5 || std::fabs(A.limiter_rpm - B.limiter_rpm) > 0.5) return false;
+		for (int I = 0; I < kMaxCylinders; ++I) {
+			if (A.firing_order[I] != B.firing_order[I]) return false;
+		}
+		return true;
+	}
 }  // namespace
 
 // --- Small DSP pieces -------------------------------------------------------------
@@ -78,8 +115,7 @@ void AudioRenderer::Init(int InSampleRate)
 	Noise2.S = 0x2468ACE1u;
 	PopNoise.S = 0x0BADF00Du;
 
-	ModelSpec = EngineSpec{};
-	Engine.Configure(ModelSpec);
+	Engine.Configure(EngineSpec{});
 	ModelCtrl = EngineInputs{};
 	ModelAudio = EngineInputs{};
 	NumHarm = 8;
@@ -156,15 +192,14 @@ void AudioRenderer::BlockControl(const AudioParams& P, const AudioConfig& C, int
 	const float Rpm = RpmS.V, Thr = ThrS.V;
 	const float RpmN = ASClamp(Rpm / ASRpmRef, 0.f, 1.2f);
 
-	// Reconfigure the engine model when the car's cylinder count changes.
-	if (ModelSpec.cylinders != Cyl || NumHarm != 2 * Cyl)
+	// Reconfigure the engine model when the car's engine spec changes
+	// (cylinders, firing order, displacement, idle/limiter, turbo).
+	const EngineSpec NewSpec = ASSpecFromParams(P, Cyl);
+	const int NewHarm = 2 * Cyl < kMaxHarm ? 2 * Cyl : kMaxHarm;
+	if (!ASSameSpec(Engine.Spec(), NewSpec) || NumHarm != NewHarm)
 	{
-		ModelSpec = EngineSpec{};
-		ModelSpec.cylinders = Cyl;
-		ModelSpec.turbo = P.bTurbo;
-		ModelSpec.displacement_l = 2.0;
-		Engine.Configure(ModelSpec);
-		NumHarm = 2 * Cyl < kMaxHarm ? 2 * Cyl : kMaxHarm;
+		Engine.Configure(NewSpec);
+		NumHarm = NewHarm;
 		LastSlot = -1;
 	}
 

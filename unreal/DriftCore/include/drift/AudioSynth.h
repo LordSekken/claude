@@ -36,6 +36,10 @@ struct AudioParams
 	float SpeedMs = 0.f;
 	int Cylinders = 4;
 	bool bTurbo = false;
+	int FiringOrder[kMaxCylinders] = {1, 3, 4, 2, 0, 0, 0, 0, 0, 0, 0, 0};   // 1-based; invalid = default for the count
+	float DisplacementL = 2.f;
+	float IdleRpm = 900.f;
+	float LimiterRpm = 7500.f;
 	AudioWheel Wheels[4];
 };
 
@@ -156,7 +160,6 @@ private:
 	EngineModel Engine;
 	EngineInputs ModelCtrl;       // per-block control values
 	EngineInputs ModelAudio;      // per-sample smoothed values
-	EngineSpec ModelSpec;
 
 	// Engine state
 	Smooth RpmS, ThrS, LoadS, BoostS, ThrFastS, ThrSlowS, LimEnvS, BovAtkS, TurboLvlS, WhineS, RoadS;

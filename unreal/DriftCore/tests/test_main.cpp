@@ -1418,6 +1418,138 @@ void TestAudioSynth()
 		WallMs, CpuSeconds, CorePct, (CpuSeconds * 1000.0) / WallMs);
 	CHECK(CorePct < 50.0, "audio synthesis is cheaper than real time: %.2f%% of one core", CorePct);
 }
+
+std::vector<int> FiringSequence(EngineModel& M, double Rpm, int Cycles)
+{
+	EngineInputs In{Rpm, 1.0, 1.0, 0.0, false};
+	M.Reset();
+	M.Advance(0.0, In);
+	std::vector<int> Seq;
+	int Prev = -1;
+	const int Steps = Cycles * 400;
+	const double Dt = (120.0 / Rpm) * static_cast<double>(Cycles) / Steps;
+	for (int I = 0; I < Steps; ++I) {
+		M.Advance(Dt, In);
+		const EngineOutput& O = M.Output();
+		if (O.firing_slot != Prev) {
+			Prev = O.firing_slot;
+			Seq.push_back(O.firing_cylinder);
+		}
+	}
+	return Seq;
+}
+
+void TestAcEngineData()
+{
+	// Defaults: Miata-style 4-cylinder, 1-3-4-2, 7500 rpm model redline.
+	CarSpec Def;
+	EngineSpec DefEng;
+	CHECK(Def.cylinders == 4 && Def.firing_order == std::vector<int>({1, 3, 4, 2}), "default car spec: 4-cyl 1-3-4-2 (got %d, %d entries)", Def.cylinders, static_cast<int>(Def.firing_order.size()));
+	CHECK(DefEng.cylinders == 4 && DefEng.firing_order[0] == 1 && DefEng.firing_order[3] == 2 && DefEng.limiter_rpm == 7500.0 && DefEng.displacement_l == 2.0,
+		"default engine spec: 4-cyl 1-3-4-2, 7500 rpm, 2.0 L");
+
+	// 6-cylinder from AC fields (cylinders, firing order, limiter, idle, displacement).
+	std::string Err;
+	CarSpec I6;
+	const char* Json6 = "{\"cylinders\":6,\"firing_order\":[1,5,3,6,2,4],\"limiter_rpm\":7000,\"idle_rpm\":800,\"displacement_l\":3.0,\"turbo\":false}";
+	CHECK(CarSpec::FromJson(Json6, I6, &Err), "parse 6-cyl car: %s", Err.c_str());
+	CHECK(I6.cylinders == 6 && I6.firing_order == std::vector<int>({1, 5, 3, 6, 2, 4}), "6-cyl firing order parsed: %d entries", static_cast<int>(I6.firing_order.size()));
+	CHECK(I6.limiter_rpm == 7000.0 && I6.idle_rpm == 800.0 && std::fabs(I6.displacement_l - 3.0) < 1e-6 && !I6.turbo, "6-cyl limiter/idle/displacement");
+
+	EngineSpec S6;
+	S6.cylinders = I6.cylinders;
+	S6.displacement_l = I6.displacement_l;
+	S6.idle_rpm = I6.idle_rpm;
+	S6.limiter_rpm = I6.limiter_rpm;
+	S6.turbo = I6.turbo;
+	for (size_t I = 0; I < I6.firing_order.size() && I < static_cast<size_t>(kMaxCylinders); ++I) S6.firing_order[I] = I6.firing_order[I];
+	EngineModel M6;
+	M6.Configure(S6);
+	const std::vector<int> Seq6 = FiringSequence(M6, 6000.0, 2);
+	const int Want6[6] = {0, 4, 2, 5, 1, 3};   // 1-5-3-6-2-4
+	bool Ok6 = Seq6.size() >= 12;
+	for (int I = 0; I < 12 && Ok6; ++I) if (Seq6[static_cast<size_t>(I)] != Want6[I % 6]) Ok6 = false;
+	CHECK(Ok6, "6-cyl model fires 1-5-3-6-2-4 (got %d entries, first %d %d %d %d %d %d)", static_cast<int>(Seq6.size()),
+		Seq6.size() > 0 ? Seq6[0] : -1, Seq6.size() > 1 ? Seq6[1] : -1, Seq6.size() > 2 ? Seq6[2] : -1,
+		Seq6.size() > 3 ? Seq6[3] : -1, Seq6.size() > 4 ? Seq6[4] : -1, Seq6.size() > 5 ? Seq6[5] : -1);
+	M6.Advance(0.001, EngineInputs{6000.0, 1.0, 1.0, 0.0, false});
+	CHECK(std::fabs(M6.Output().firing_hz - 300.0) < 0.1, "6-cyl firing frequency at 6000 rpm: %.1f Hz (expect 300)", M6.Output().firing_hz);
+	M6.UpdateHarmonics(EngineInputs{6000.0, 1.0, 1.0, 0.8, false}, 12);
+	int Best6 = 1;
+	for (int K = 2; K <= 12; ++K) if (M6.Output().harmonic_amp[K] > M6.Output().harmonic_amp[Best6]) Best6 = K;
+	CHECK(Best6 == 6 && M6.Output().harmonic_amp[6] > 0.05, "6-cyl firing harmonic is order 6: strongest %d, amp %.3f", Best6, M6.Output().harmonic_amp[6]);
+
+	// 8-cylinder with bore/stroke instead of explicit displacement.
+	CarSpec V8;
+	const char* Json8 = "{\"cylinders\":8,\"firing_order\":[1,8,4,3,6,5,7,2],\"bore_mm\":101.6,\"stroke_mm\":88.4,\"limiter_rpm\":6500,\"idle_rpm\":750}";
+	CHECK(CarSpec::FromJson(Json8, V8, &Err), "parse 8-cyl car: %s", Err.c_str());
+	CHECK(V8.cylinders == 8 && V8.firing_order == std::vector<int>({1, 8, 4, 3, 6, 5, 7, 2}), "8-cyl firing order parsed: %d entries", static_cast<int>(V8.firing_order.size()));
+	CHECK(std::fabs(V8.displacement_l - 5.732) < 0.02, "8-cyl displacement from bore/stroke: %.3f L (expect ~5.73)", V8.displacement_l);
+	EngineSpec S8;
+	S8.cylinders = V8.cylinders;
+	S8.displacement_l = V8.displacement_l;
+	S8.idle_rpm = V8.idle_rpm;
+	S8.limiter_rpm = V8.limiter_rpm;
+	for (size_t I = 0; I < V8.firing_order.size() && I < static_cast<size_t>(kMaxCylinders); ++I) S8.firing_order[I] = V8.firing_order[I];
+	EngineModel M8;
+	M8.Configure(S8);
+	const std::vector<int> Seq8 = FiringSequence(M8, 6000.0, 2);
+	const int Want8[8] = {0, 7, 3, 2, 5, 4, 6, 1};   // 1-8-4-3-6-5-7-2
+	bool Ok8 = Seq8.size() >= 16;
+	for (int I = 0; I < 16 && Ok8; ++I) if (Seq8[static_cast<size_t>(I)] != Want8[I % 8]) Ok8 = false;
+	CHECK(Ok8, "8-cyl model fires 1-8-4-3-6-5-7-2 (got %d entries, first %d %d %d %d)", static_cast<int>(Seq8.size()),
+		Seq8.size() > 0 ? Seq8[0] : -1, Seq8.size() > 1 ? Seq8[1] : -1, Seq8.size() > 2 ? Seq8[2] : -1, Seq8.size() > 3 ? Seq8[3] : -1);
+	M8.Advance(0.001, EngineInputs{6000.0, 1.0, 1.0, 0.0, false});
+	CHECK(std::fabs(M8.Output().firing_hz - 400.0) < 0.1, "8-cyl firing frequency at 6000 rpm: %.1f Hz (expect 400)", M8.Output().firing_hz);
+	M8.UpdateHarmonics(EngineInputs{6000.0, 1.0, 1.0, 0.8, false}, 16);
+	int Best8 = 1;
+	for (int K = 2; K <= 16; ++K) if (M8.Output().harmonic_amp[K] > M8.Output().harmonic_amp[Best8]) Best8 = K;
+	CHECK(Best8 == 8 && M8.Output().harmonic_amp[8] > 0.05, "8-cyl firing harmonic is order 8: strongest %d, amp %.3f", Best8, M8.Output().harmonic_amp[8]);
+
+	// Invalid/missing order falls back safely.
+	CarSpec Fallback;
+	CHECK(CarSpec::FromJson("{\"cylinders\":6,\"firing_order\":[1,1,2,3,4,5]}", Fallback, &Err), "parse fallback order: %s", Err.c_str());
+	CHECK(Fallback.firing_order == std::vector<int>({1, 2, 3, 4, 5, 6}), "invalid firing order falls back to even 1..N");
+
+	// Turbo 6-cylinder: car spec -> audio params -> renderer model, boost is audible.
+	CarSpec Turbo;
+	const char* JsonTurbo = "{\"cylinders\":6,\"firing_order\":[1,5,3,6,2,4],\"displacement_l\":3.0,\"idle_rpm\":800,\"limiter_rpm\":7000,\"turbo\":true,\"boost_stock\":0.8,\"boost_target\":0.8}";
+	CHECK(CarSpec::FromJson(JsonTurbo, Turbo, &Err), "parse turbo car: %s", Err.c_str());
+	CHECK(Turbo.turbo && std::fabs(Turbo.boost_target - 0.8) < 1e-6, "turbo car boost target: %.2f bar", Turbo.boost_target);
+	drift::AudioConfig C;
+	drift::AudioParams P;
+	P.Rpm = 4500.f; P.Throttle = 1.f; P.Load = 1.f; P.Gear = 3; P.SpeedMs = 25.f;
+	P.Cylinders = Turbo.cylinders; P.bTurbo = Turbo.turbo;
+	P.DisplacementL = static_cast<float>(Turbo.displacement_l);
+	P.IdleRpm = static_cast<float>(Turbo.idle_rpm);
+	P.LimiterRpm = static_cast<float>(Turbo.limiter_rpm);
+	for (size_t I = 0; I < Turbo.firing_order.size() && I < static_cast<size_t>(kMaxCylinders); ++I) P.FiringOrder[I] = Turbo.firing_order[I];
+	for (int W = 0; W < 4; ++W) P.Wheels[W].Load = 0.f;
+	auto RenderRms = [&](float Boost) {
+		drift::AudioRenderer R;
+		R.Init(48000);
+		drift::AudioParams Q = P;
+		Q.BoostBar = Boost;
+		std::vector<float> B(static_cast<size_t>(24000) * 2);
+		R.Render(Q, C, B.data(), 24000, 2);
+		double Sum = 0.0;
+		bool Finite = true;
+		for (float X : B) { Finite = Finite && std::isfinite(X); Sum += static_cast<double>(X) * X; }
+		if (Boost > 0.f) CHECK(Finite, "turbo render finite");
+		const EngineSpec& S = R.Model().Spec();
+		if (Boost > 0.f) {
+			CHECK(S.cylinders == 6 && S.firing_order[0] == 1 && S.firing_order[1] == 5 && S.firing_order[4] == 2 && S.firing_order[5] == 4,
+				"renderer model uses car firing order 1-5-3-6-2-4");
+			CHECK(S.turbo && std::fabs(S.displacement_l - 3.0) < 1e-4 && S.limiter_rpm == 7000.0 && S.idle_rpm == 800.0,
+				"renderer model uses car displacement %.2f L, limiter %.0f, idle %.0f, turbo %d", S.displacement_l, S.limiter_rpm, S.idle_rpm, static_cast<int>(S.turbo));
+		}
+		return std::sqrt(Sum / B.size());
+	};
+	const double RmsNa = RenderRms(0.f);
+	const double RmsBoost = RenderRms(0.8f);
+	std::printf("  turbo audio RMS: NA %.4f vs 0.8 bar %.4f\n", RmsNa, RmsBoost);
+	CHECK(RmsBoost > RmsNa * 1.05 && RmsBoost > 0.01, "turbo boost raises audio level: %.4f -> %.4f", RmsNa, RmsBoost);
+}
 }  // namespace
 
 int main() {
@@ -1466,6 +1598,7 @@ int main() {
 		{"ffb crest lightens", TestFfbCrestLightens},
 		{"engine model", TestEngineModel},
 		{"audio synthesis", TestAudioSynth},
+		{"AC engine data", TestAcEngineData},
 	};
 	for (const T& t : tests) {
 		const int before = g_failed;

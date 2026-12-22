@@ -62,6 +62,8 @@ struct CarSpec {
 	double limiter_hz = 0.0;      // AC LIMITER_HZ: fuel-cut pulses of 1/hz; 0 = 60 ms cut
 	double engine_inertia = 0.18;
 	int cylinders = 4;            // engine cylinder count (sound model)
+	std::vector<int> firing_order{1, 3, 4, 2};   // 1-based cylinder numbers in firing sequence
+	double displacement_l = 2.0;  // swept displacement, litres (sound engine model); or bore_mm/stroke_mm in JSON
 	double coast_nm = 30.0;
 	bool turbo = false;
 	double boost_stock = 0.0, boost_target = 0.0;

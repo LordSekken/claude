@@ -92,6 +92,16 @@ static void ReadCurve(const JsonValue& a, std::vector<double>& x, std::vector<do
 	}
 }
 
+static bool ValidFiringOrder(const std::vector<int>& order, int cyl) {
+	if (cyl < 1 || cyl > 12 || static_cast<int>(order.size()) != cyl) return false;
+	bool seen[12] = {};
+	for (int c : order) {
+		if (c < 1 || c > cyl || seen[c - 1]) return false;
+		seen[c - 1] = true;
+	}
+	return true;
+}
+
 static std::vector<double> ReadNums(const JsonValue& a) {
 	std::vector<double> out;
 	if (!a.IsArray()) return out;
@@ -179,6 +189,35 @@ void CarSpec::FromJsonValue(const JsonValue& root, CarSpec& c) {
 	c.cylinders = static_cast<int>(v.Num("cylinders", c.cylinders));
 	if (c.cylinders < 1) c.cylinders = 1;
 	if (c.cylinders > 12) c.cylinders = 12;
+	std::vector<int> firing;
+	const JsonValue& fo = v["firing_order"];
+	if (fo.IsArray()) {
+		for (const JsonValue& e : fo.arr) {
+			if (e.IsNumber()) firing.push_back(static_cast<int>(e.num));
+		}
+	}
+	if (ValidFiringOrder(firing, c.cylinders)) {
+		c.firing_order = firing;
+	} else if (!ValidFiringOrder(c.firing_order, c.cylinders)) {
+		// No usable order: 1-3-4-2 for a four, even 1..N for other counts.
+		c.firing_order.clear();
+		if (c.cylinders == 4) {
+			c.firing_order = {1, 3, 4, 2};
+		} else {
+			for (int i = 1; i <= c.cylinders; ++i) c.firing_order.push_back(i);
+		}
+	}
+	if (v.Has("displacement_l")) {
+		c.displacement_l = Clamp(v.Num("displacement_l", c.displacement_l), 0.3, 10.0);
+	} else if (v.Has("displacement_cc")) {
+		c.displacement_l = Clamp(v.Num("displacement_cc", c.displacement_l * 1000.0) / 1000.0, 0.3, 10.0);
+	} else if (v.Has("bore_mm") && v.Has("stroke_mm")) {
+		const double bore = v.Num("bore_mm", 0.0), stroke = v.Num("stroke_mm", 0.0);
+		if (bore > 0.0 && stroke > 0.0) {
+			const double disp = 3.14159265358979323846 * 0.25 * (bore / 1000.0) * (bore / 1000.0) * (stroke / 1000.0) * c.cylinders * 1000.0;
+			c.displacement_l = Clamp(disp, 0.3, 10.0);
+		}
+	}
 	c.coast_nm = v.Num("coast_nm", c.coast_nm);
 	c.turbo = v.Bool("turbo", c.turbo);
 	c.boost_stock = v.Num("boost_stock", c.boost_stock);

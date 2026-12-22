@@ -186,6 +186,7 @@ static func assemble(build: Dictionary, lib: PartsLibrary) -> Dictionary:
 	for p: Array in eng.torque_curve:
 		rpm_arr.append(float(p[0]))
 		nm_arr.append(float(p[1]))
+	var cylinders := _cylinders(eng)
 	var turbo := str(eng.get("aspiration", "na")) != "na"
 	var boost_stock := JsonUtil.num(eng, "boost_bar", 0.0)
 	var boost_target := _opt(t.boost_bar, boost_stock) if turbo else 0.0
@@ -284,7 +285,9 @@ static func assemble(build: Dictionary, lib: PartsLibrary) -> Dictionary:
 		"shift_window_rpm": JsonUtil.num(trans, "shift_window_rpm", 900.0),
 		"cda": JsonUtil.num(ch, "cd", 0.34) * JsonUtil.num(ch, "frontal_area_m2", 2.1),
 		"engine_name": str(eng.name),
-		"cylinders": _cylinders(eng),
+		"cylinders": cylinders,
+		"firing_order": _firing_order(eng, cylinders),
+		"displacement_l": clampf(JsonUtil.num(eng, "displacement_l", 2.0), 0.3, 10.0),
 		"boxer": str(eng.get("layout", "")).to_lower().begins_with("flat") or str(eng.name).to_lower().contains("subaru ej"),
 		"transmission_name": str(trans.name),
 		"chassis_name": str(ch.name),
@@ -309,12 +312,22 @@ static func spec_json(spec: Dictionary, id: String) -> String:
 
 static func _cylinders(eng: Dictionary) -> int:
 	if eng.has("cylinders"):
-		return int(eng.cylinders)
+		return clampi(int(eng.cylinders), 1, 12)
 	var n := str(eng.get("name", "")).to_upper() + " " + str(eng.get("layout", "")).to_upper()
 	for pair in [["V12", 12], ["V10", 10], ["V8", 8], ["LS3", 8], ["V6", 6], ["I6", 6], ["2JZ", 6], ["1JZ", 6], ["RB2", 6], ["M52", 6], ["FLAT6", 6], ["ROTARY", 2], ["13B", 2], ["I3", 3]]:
 		if n.contains(pair[0]):
 			return pair[1]
 	return 4
+
+
+static func _firing_order(eng: Dictionary, cyl: int) -> Array[int]:
+	var raw: Variant = eng.get("firing_order", null)
+	if raw is Array and AcCarImporter.valid_firing_order(raw, cyl):
+		var out: Array[int] = []
+		for v: Variant in raw:
+			out.append(int(v))
+		return out
+	return AcCarImporter.default_firing_order(cyl)
 
 
 static func _tire_params(tdef: Dictionary, width_mm: float) -> Dictionary:

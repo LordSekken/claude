@@ -22,6 +22,13 @@ namespace
 		A.SpeedMs = P.SpeedMs;
 		A.Cylinders = P.Cylinders;
 		A.bTurbo = P.bTurbo;
+		for (int32 I = 0; I < 12; ++I)
+		{
+			A.FiringOrder[I] = P.FiringOrder[I];
+		}
+		A.DisplacementL = P.DisplacementL;
+		A.IdleRpm = P.IdleRpm;
+		A.LimiterRpm = P.LimiterRpm;
 		for (int32 I = 0; I < 4; ++I)
 		{
 			const FDriftAudioWheel& W = P.Wheels[I];
@@ -85,8 +92,20 @@ FDriftAudioParams FDriftAudioParams::FromVehicle(const drift::Vehicle& V)
 	P.bLimiter = Thr > 0.3 && CarRpm >= V.Spec().limiter_rpm * 0.985;
 	P.BoostBar = static_cast<float>(FMath::Max(0.0, V.Boost()));
 	P.SpeedMs = static_cast<float>(V.Speed());
-	P.Cylinders = V.Spec().cylinders;
-	P.bTurbo = V.Spec().turbo;
+	const drift::CarSpec& Spec = V.Spec();
+	P.Cylinders = Spec.cylinders;
+	P.bTurbo = Spec.turbo;
+	for (int32 I = 0; I < 12; ++I)
+	{
+		P.FiringOrder[I] = 0;
+	}
+	for (size_t I = 0; I < Spec.firing_order.size() && I < 12; ++I)
+	{
+		P.FiringOrder[I] = Spec.firing_order[I];
+	}
+	P.DisplacementL = static_cast<float>(Spec.displacement_l);
+	P.IdleRpm = static_cast<float>(Spec.idle_rpm);
+	P.LimiterRpm = static_cast<float>(Spec.limiter_rpm);
 	for (int32 I = 0; I < 4; ++I)
 	{
 		const drift::WheelState& W = V.Wheel(I);

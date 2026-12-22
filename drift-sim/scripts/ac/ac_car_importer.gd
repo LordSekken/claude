@@ -5,6 +5,87 @@ extends RefCounted
 ## Packed cars (data.acd only) must be unpacked first - Content Manager can
 ## do this ("Unpack data" for the car).
 
+## --- AC engine data helpers ------------------------------------------------
+
+## First numeric value of any key across all sections of an AC ini (keys are upper-case). -1 if missing.
+static func _ini_num_any(ini: Dictionary, keys: Array) -> float:
+	for key: String in keys:
+		for sec: Variant in ini.values():
+			if sec is Dictionary and (sec as Dictionary).has(key):
+				var t := str((sec as Dictionary)[key]).split(",")[0].strip_edges()
+				if t.is_valid_float():
+					return t.to_float()
+	return -1.0
+
+
+static func _ini_str_any(ini: Dictionary, keys: Array) -> String:
+	for key: String in keys:
+		for sec: Variant in ini.values():
+			if sec is Dictionary and (sec as Dictionary).has(key):
+				return str((sec as Dictionary)[key]).strip_edges()
+	return ""
+
+
+## Common firing order (1-based cylinder numbers) for a 4-stroke engine.
+static func default_firing_order(cyl: int) -> Array[int]:
+	match cyl:
+		1: return [1]
+		2: return [1, 2]
+		3: return [1, 2, 3]
+		4: return [1, 3, 4, 2]
+		5: return [1, 2, 4, 5, 3]
+		6: return [1, 5, 3, 6, 2, 4]
+		8: return [1, 8, 4, 3, 6, 5, 7, 2]
+		10: return [1, 10, 9, 4, 3, 6, 5, 8, 7, 2]
+		12: return [1, 7, 5, 11, 3, 9, 6, 12, 2, 8, 4, 10]
+	return range(1, cyl + 1)
+
+
+static func valid_firing_order(order: Array, cyl: int) -> bool:
+	if order.size() != cyl or cyl < 1:
+		return false
+	var seen := {}
+	for v: Variant in order:
+		var c := int(v)
+		if c < 1 or c > cyl or seen.has(c):
+			return false
+		seen[c] = true
+	return true
+
+
+## "1-3-4-2", "1,5,3,6,2,4", "153624", "1 10 9 4 3 6 5 8 7 2" -> [1, 3, 4, 2] ...
+static func parse_firing_order(text: String, cyl: int) -> Array[int]:
+	var compact := ""
+	for ch in text:
+		if ch >= "0" and ch <= "9":
+			compact += ch
+	var out: Array[int] = []
+	if cyl > 1 and compact.length() == cyl:
+		for ch in compact:
+			out.append(int(ch))
+		if valid_firing_order(out, cyl):
+			return out
+	out.clear()
+	var run := ""
+	for ch in text:
+		if ch >= "0" and ch <= "9":
+			run += ch
+		elif run != "":
+			out.append(int(run))
+			run = ""
+	if run != "":
+		out.append(int(run))
+	return out if valid_firing_order(out, cyl) else default_firing_order(cyl)
+
+
+static func guess_cylinders(text: String) -> int:
+	var u := text.to_upper()
+	for pair in [["V12", 12], ["V10", 10], ["V8", 8], ["LS3", 8], ["V6", 6], ["I6", 6], ["2JZ", 6], ["1JZ", 6], ["RB2", 6], ["M52", 6], ["FLAT6", 6], ["ROTARY", 2], ["13B", 2], ["I3", 3]]:
+		if u.contains(pair[0]):
+			return int(pair[1])
+	return 4
+
+
 static func import_folder(dir: String) -> Dictionary:
 	var data := dir
 	if not FileAccess.file_exists(data.path_join("car.ini")) and FileAccess.file_exists(dir.path_join("data/car.ini")):
@@ -36,13 +117,50 @@ static func import_folder(dir: String) -> Dictionary:
 	if lut.size() < 3:
 		return {"ok": false, "error": "Couldn't read the engine torque curve (%s)." % lut_name}
 	var boost := 0.0
-	if eng.has("TURBO_0"):
-		boost = AcIni.f(eng, "TURBO_0", "MAX_BOOST", 0.0)
-		var wg := AcIni.f(eng, "TURBO_0", "WASTEGATE", 0.0)
-		if wg > 0.0:
-			boost = minf(boost, wg)
-	var limiter := AcIni.f(eng, "ENGINE_DATA", "LIMITER", 7000.0)
+	for sec_name: String in eng:
+		if not sec_name.begins_with("TURBO_"):
+			continue
+		var mx := AcIni.f(eng, sec_name, "MAX_BOOST", 0.0)
+		var wg := AcIni.f(eng, sec_name, "WASTEGATE", 0.0)
+		boost = maxf(boost, minf(mx, wg) if wg > 0.0 else mx)
+	var limiter := AcIni.f(eng, "ENGINE_DATA", "LIMITER", 0.0)
+	if limiter <= 0.0:   # AC: LIMITER=0 means no limiter; use the damage threshold or a sane redline.
+		limiter = AcIni.f(eng, "DAMAGE", "RPM_THRESHOLD", 7500.0)
+		if limiter <= 0.0:
+			limiter = 7500.0
 	var idle := AcIni.f(eng, "ENGINE_DATA", "MINIMUM", 900.0)
+	if idle <= 0.0:
+		idle = 900.0
+
+	# Engine geometry for the sound model. Stock AC engine.ini has no cylinder count,
+	# firing order or bore/stroke, but some mods add them: read them when present,
+	# otherwise infer cylinders from the name and use that engine's common firing order.
+	var eng_cyl := int(_ini_num_any(eng, ["CYLINDERS", "NUM_CYLINDERS", "CYLINDER_COUNT", "N_CYLINDERS", "NUMBER_OF_CYLINDERS"]))
+	if eng_cyl < 1:
+		eng_cyl = guess_cylinders(name + " " + car_dir.get_file())
+	eng_cyl = clampi(eng_cyl, 1, 12)
+	var firing_order: Array[int] = default_firing_order(eng_cyl)
+	var fo_text := _ini_str_any(eng, ["FIRING_ORDER", "FIRINGORDER"])
+	if fo_text != "":
+		var parsed := parse_firing_order(fo_text, eng_cyl)
+		if valid_firing_order(parsed, eng_cyl):
+			firing_order = parsed
+	var bore_mm := _ini_num_any(eng, ["BORE_MM", "BORE"])
+	if bore_mm > 0.0 and bore_mm <= 20.0:
+		bore_mm *= 10.0 if bore_mm >= 1.0 else 1000.0   # cm or m -> mm
+	var stroke_mm := _ini_num_any(eng, ["STROKE_MM", "STROKE"])
+	if stroke_mm > 0.0 and stroke_mm <= 20.0:
+		stroke_mm *= 10.0 if stroke_mm >= 1.0 else 1000.0
+	var displacement_l := _ini_num_any(eng, ["DISPLACEMENT_L", "SWEPT_VOLUME_L"])
+	if displacement_l <= 0.0:
+		var cc := _ini_num_any(eng, ["DISPLACEMENT_CC", "ENGINE_DISPLACEMENT", "DISPLACEMENT"])
+		if cc > 0.0:
+			displacement_l = cc / 1000.0 if cc > 30.0 else cc
+	if displacement_l <= 0.0 and bore_mm > 0.0 and stroke_mm > 0.0:
+		displacement_l = PI * 0.25 * pow(bore_mm / 1000.0, 2.0) * (stroke_mm / 1000.0) * float(eng_cyl) * 1000.0
+	if displacement_l <= 0.0:
+		displacement_l = 2.0
+	displacement_l = clampf(displacement_l, 0.3, 10.0)
 	# AC's power.lut is the naturally-aspirated curve; AC's physics applies it as
 	# lut x (1 + boost) at the engine with no drivetrain losses, and neither of
 	# our models has losses either - so take it as is (a /0.87 "crank" conversion
@@ -62,6 +180,9 @@ static func import_folder(dir: String) -> Dictionary:
 		# AC blends boost by LAG_UP per 333 Hz physics step: time constant -1 / (333 ln LAG_UP).
 		"turbo_lag_s": clampf(-1.0 / (333.0 * log(clampf(AcIni.f(eng, "TURBO_0", "LAG_UP", 0.985), 0.5, 0.9999))), 0.05, 3.0),
 		"inertia": AcIni.f(eng, "ENGINE_DATA", "INERTIA", 0.18),
+		"cylinders": eng_cyl,
+		"firing_order": firing_order,
+		"displacement_l": snappedf(displacement_l, 0.001),
 		# AC's engine braking: linear from 0 to COAST_REF TORQUE at COAST_REF RPM (NON_LINEARITY 0).
 		"coast_torque_nm": AcIni.f(eng, "COAST_REF", "TORQUE", 0.0) * limiter / maxf(AcIni.f(eng, "COAST_REF", "RPM", limiter), 1.0),
 		# AC cuts fuel in pulses of 1 / LIMITER_HZ at the limiter.

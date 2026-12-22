@@ -26,6 +26,10 @@ static func export_car(car_dir: String, project_dir: String, skin := "", base_bu
 	if model.is_empty():
 		return {"ok": false, "message": "Couldn't load the car model in %s (needs a .kn5 with WHEEL_LF/RF/LR/RR)." % car_dir}
 	var id := JsonUtil.slugify(car_dir.trim_suffix("/").trim_suffix("\\").get_file())
+	# AC physics is either loose in data/ or encrypted in data.acd. Skip encrypted cars
+	# instead of exporting them with a stand-in base build.
+	if not FileAccess.file_exists(car_dir.path_join("data/engine.ini")) and (FileAccess.file_exists(car_dir.path_join("data.acd")) or FileAccess.file_exists(car_dir.path_join("data/data.acd"))):
+		return {"ok": false, "message": "Skipped %s: AC car data is encrypted (data.acd only). Unpack the car data first (Content Manager: select the car > 'Unpack data'), then import again." % id}
 	var root: Node3D = model.root
 	var named: Dictionary = model.named
 	var offset: Vector3 = model.geo.offset
@@ -348,6 +352,8 @@ static func _plain(tex: Variant, cache: Dictionary) -> Texture2D:
 ## The car's physics: its own unpacked data/*.ini when present, else a Drift
 ## Lab build. Either way resized to the model's wheels.
 static func _spec(car_dir: String, base_build: String, model: Dictionary) -> Dictionary:
+	if not FileAccess.file_exists(car_dir.path_join("data/engine.ini")) and (FileAccess.file_exists(car_dir.path_join("data.acd")) or FileAccess.file_exists(car_dir.path_join("data/data.acd"))):
+		return {"ok": false, "message": "Skipped %s: AC car data is encrypted (data.acd only). Unpack the car data first (Content Manager: select the car > 'Unpack data'), then import again." % car_dir.trim_suffix("/").trim_suffix("\\").get_file()}
 	var lib := PartsLibrary.new()
 	lib.reload()
 	var build: Dictionary = {}

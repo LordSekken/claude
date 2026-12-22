@@ -25,6 +25,7 @@ func _init() -> void:
 	test_tracer()
 	test_scorer()
 	test_ac_import()
+	test_ac_engine()
 	test_ac_export()
 	test_ac_track_package()
 	test_ac_fast_lane()
@@ -230,6 +231,74 @@ func test_ac_import() -> void:
 		check(absf(float(res.spec.handbrake_torque) - 5200.0) < 1.0, "AC HANDBRAKE_TORQUE is per wheel: %s" % res.spec.handbrake_torque)
 		check(float(res.spec.tire_f.mu_lat) > float(res.spec.tire_r.mu_lat), "front grippier than rear, as in the AC file")
 		check(float(res.stats.peak_hp) > 150.0 and float(res.stats.peak_hp) < 360.0, "AC turbo engine power plausible (%s)" % res.stats.peak_hp)
+		check(int(res.spec.cylinders) == 4 and res.spec.firing_order == [1, 3, 4, 2], "AC default engine: 4-cyl 1-3-4-2 (%s)" % [res.spec.get("firing_order")])
+		check(int(res.spec.limiter_rpm) == 7800 and int(res.spec.idle_rpm) == 900, "AC limiter/idle imported")
+		check(res.spec.turbo == true and absf(float(res.spec.boost_stock) - 0.9) < 1e-6, "AC turbo boost imported: %s" % res.spec.get("boost_stock"))
+
+
+func _write_ac_car_files(dir_name: String, engine_ini: String, with_data := true) -> String:
+	var root := "user://" + dir_name
+	if with_data:
+		var dir := root + "/data"
+		DirAccess.make_dir_recursive_absolute(dir)
+		var files := {
+			"car.ini": "[INFO]\nSCREEN_NAME=Test Car\n[BASIC]\nTOTALMASS=1300\nINERTIA=1.7,1.3,4.4\n[CONTROLS]\nSTEER_LOCK=450\nSTEER_RATIO=-8.5\n",
+			"engine.ini": engine_ini,
+			"power.lut": "0|0\n1000|120\n2500|200\n4500|260\n6000|250\n7000|210\n8000|170\n",
+			"drivetrain.ini": "[TRACTION]\nTYPE=RWD\n[GEARS]\nCOUNT=5\nGEAR_R=-3.3\nGEAR_1=3.2\nGEAR_2=1.9\nGEAR_3=1.3\nGEAR_4=1.0\nGEAR_5=0.8\nFINAL=4.0\n[DIFFERENTIAL]\nPOWER=0.6\nCOAST=0.4\nPRELOAD=60\n[CLUTCH]\nMAX_TORQUE=600\n[GEARBOX]\nCHANGE_UP_TIME=150\n",
+			"suspensions.ini": "[BASIC]\nWHEELBASE=2.6\nCG_LOCATION=0.52\n[FRONT]\nBASEY=-0.1\nTRACK=1.5\nSPRING_RATE=80000\nDAMP_BUMP=3000\nDAMP_REBOUND=5000\n[REAR]\nBASEY=-0.1\nTRACK=1.5\nSPRING_RATE=70000\nDAMP_BUMP=3000\nDAMP_REBOUND=5000\n[ARB]\nFRONT=20000\nREAR=10000\n",
+			"tyres.ini": "[COMPOUND_DEFAULT]\nINDEX=0\n[FRONT]\nWIDTH=0.235\nRADIUS=0.32\nDY_REF=1.3\nDX_REF=1.3\nFRICTION_LIMIT_ANGLE=10.0\n[REAR]\nWIDTH=0.255\nRADIUS=0.32\nDY_REF=1.3\nDX_REF=1.3\nFRICTION_LIMIT_ANGLE=10.0\n",
+			"brakes.ini": "[DATA]\nMAX_TORQUE=2500\nFRONT_SHARE=0.65\nHANDBRAKE_TORQUE=1000\n",
+		}
+		for f: String in files:
+			var fa := FileAccess.open(dir.path_join(f), FileAccess.WRITE)
+			fa.store_string(files[f])
+			fa.close()
+	else:
+		DirAccess.make_dir_recursive_absolute(root)
+		var fa := FileAccess.open(root.path_join("data.acd"), FileAccess.WRITE)
+		fa.store_string("encrypted")
+		fa.close()
+	return ProjectSettings.globalize_path(root)
+
+
+func test_ac_engine() -> void:
+	# 6-cylinder: explicit cylinders, firing order, limiter/idle, displacement in cc.
+	var d6 := _write_ac_car_files("test_ac_engine6", "[HEADER]\nPOWER_CURVE=power.lut\n[ENGINE_DATA]\nINERTIA=0.2\nLIMITER=6800\nLIMITER_HZ=20\nMINIMUM=800\nCYLINDERS=6\nFIRING_ORDER=1-5-3-6-2-4\nDISPLACEMENT_CC=3000\n")
+	var r6 := AcCarImporter.import_folder(d6)
+	check(r6.ok, "6-cyl AC import: %s" % r6.get("error", ""))
+	if r6.ok:
+		var res6 := CarBuilder.assemble(r6.build, app.parts)
+		check(res6.ok, "6-cyl AC car assembles")
+		if res6.ok:
+			check(int(res6.spec.cylinders) == 6, "AC engine.ini cylinders=6: %s" % res6.spec.get("cylinders"))
+			check(res6.spec.firing_order == [1, 5, 3, 6, 2, 4], "AC engine.ini 6-cyl firing order: %s" % [res6.spec.get("firing_order")])
+			check(absf(float(res6.spec.limiter_rpm) - 6800.0) < 0.5 and absf(float(res6.spec.idle_rpm) - 800.0) < 0.5, "AC 6-cyl limiter/idle")
+			check(absf(float(res6.spec.displacement_l) - 3.0) < 0.002, "AC 6-cyl displacement 3.0 L: %s" % res6.spec.get("displacement_l"))
+			check(res6.spec.turbo == false, "AC NA car is not turbo")
+
+	# 8-cylinder turbo: compact firing order, bore/stroke displacement, boost from [TURBO_0].
+	var d8 := _write_ac_car_files("test_ac_engine8", "[HEADER]\nPOWER_CURVE=power.lut\n[ENGINE_DATA]\nINERTIA=0.25\nLIMITER=7000\nLIMITER_HZ=25\nMINIMUM=850\nCYLINDERS=8\nFIRING_ORDER=18436572\nBORE=101.6\nSTROKE=88.4\n[TURBO_0]\nLAG_UP=0.99\nMAX_BOOST=0.8\nWASTEGATE=0.8\nREFERENCE_RPM=3500\n")
+	var r8 := AcCarImporter.import_folder(d8)
+	check(r8.ok, "8-cyl turbo AC import: %s" % r8.get("error", ""))
+	if r8.ok:
+		var res8 := CarBuilder.assemble(r8.build, app.parts)
+		check(res8.ok, "8-cyl turbo AC car assembles")
+		if res8.ok:
+			check(int(res8.spec.cylinders) == 8, "AC engine.ini cylinders=8: %s" % res8.spec.get("cylinders"))
+			check(res8.spec.firing_order == [1, 8, 4, 3, 6, 5, 7, 2], "AC engine.ini 8-cyl firing order: %s" % [res8.spec.get("firing_order")])
+			check(absf(float(res8.spec.displacement_l) - 5.73) < 0.05, "AC 8-cyl displacement from bore/stroke: %s" % res8.spec.get("displacement_l"))
+			check(res8.spec.turbo == true and absf(float(res8.spec.boost_stock) - 0.8) < 1e-6 and absf(float(res8.spec.boost_target) - 0.8) < 1e-6,
+				"AC turbo boost 0.8 bar: %s / %s" % [res8.spec.get("boost_stock"), res8.spec.get("boost_target")])
+			check(absf(float(res8.spec.limiter_rpm) - 7000.0) < 0.5 and absf(float(res8.spec.idle_rpm) - 850.0) < 0.5, "AC turbo limiter/idle")
+
+	# Encrypted car (data.acd only): importer and Unreal exporter skip it with a note.
+	var enc := _write_ac_car_files("test_ac_encrypted", "", false)
+	var re := AcCarImporter.import_folder(enc)
+	check(not re.ok and str(re.get("error", "")).to_lower().contains("data.acd"), "encrypted AC car is skipped with a data.acd note")
+	var se := UnrealCarExporter._spec(enc, "miata_na_bp_turbo", {})
+	check(not se.ok and str(se.get("message", "")).to_lower().contains("encrypted") and str(se.get("message", "")).to_lower().contains("data.acd"),
+		"Unreal export skips encrypted AC car with a note: %s" % se.get("message", ""))
 
 
 func test_unreal_export() -> void:

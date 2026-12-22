@@ -38,6 +38,10 @@ struct FDriftAudioParams
 	float SpeedMs = 0.f;
 	int32 Cylinders = 4;       // from the car spec
 	bool bTurbo = false;
+	int32 FiringOrder[12] = {1, 3, 4, 2, 0, 0, 0, 0, 0, 0, 0, 0};   // 1-based cylinder numbers in firing sequence
+	float DisplacementL = 2.f;
+	float IdleRpm = 900.f;
+	float LimiterRpm = 7500.f;
 	FDriftAudioWheel Wheels[4];
 
 	/** The local car, straight from DriftCore (also valid on the Chrono backend). */
