@@ -32,6 +32,11 @@ we do not copy anyone's code. Outputs go to `C:\Dev\ac_re\...` or `unreal/DriftG
 - Spawn: racing line first; else the start dummy if it lies on the road; else `RoadSpawn` picks a road spot and the heading with the
   longest clear run (on the road, no wall) near it. Pit-lane pads do not count as road (Brooklyn Park's pit dummy sat on an isolated
   pit pad facing a fence). track.json records `spawn` (racing_line / dummy / road / origin).
+- Foliage: the exporter writes `foliage_points.json` (Drift Lab `FoliageScatter` + `data/foliage/foliage_species.json`): trees,
+  bushes and grass kept off the road/kerbs and walls, dense near the road and thinning out. Unreal builds the card meshes and
+  wind materials from CC0 Poly Haven textures (`Scripts/make_foliage_assets.py`, `Scripts/build_foliage.py`) and instances them
+  in `build_track_level.py`. AC tracks also get our world-projected tiling asphalt on their ROAD mesh (`road_material: false` in
+  track.json keeps the AC texture).
 - Still missing: friction table consumed by DriftUnrealWorld,
   ROTATION in models.ini (flagged as a warning), encrypted kn5 files (some paid DLC), multi-layout
   `data/` extras (cameras, ai_hints), AC surface sound/vibration (`SIN_HEIGHT` bumps).

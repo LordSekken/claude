@@ -1,0 +1,12 @@
+{
+  "format": "drift_lab_foliage_species_1",
+  "comment": "Roadside vegetation for exported tracks. Meshes are our own low-poly cards built from Poly Haven CC0 textures by unreal/DriftGame/Scripts/make_foliage_assets.py and imported into /Game/Foliage by Scripts/build_foliage.py; until they are imported the game skips a species (or uses stand-in shapes with drift.FoliagePlaceholder 1). density = instances per 100 m2 at the peak distance from the road; the density rises from min_road_dist to peak_dist and then thins with 'falloff' metres; scale is a uniform factor on the mesh as imported (metres); cull_* are metres from the camera.",
+  "species": [
+    {"id": "tree_01", "kind": "tree", "mesh": "/Game/Foliage/SM_tree_01.SM_tree_01", "min_road_dist": 7.0, "peak_dist": 14.0, "falloff": 45.0, "density": 0.7, "scale": [0.85, 1.35], "min_spacing": 5.0, "cull_start": 180.0, "cull_end": 300.0, "max_count": 2200},
+    {"id": "tree_02", "kind": "tree", "mesh": "/Game/Foliage/SM_tree_02.SM_tree_02", "min_road_dist": 8.0, "peak_dist": 18.0, "falloff": 50.0, "density": 0.45, "scale": [0.85, 1.3], "min_spacing": 5.0, "cull_start": 180.0, "cull_end": 300.0, "max_count": 1600},
+    {"id": "shrub_01", "kind": "bush", "mesh": "/Game/Foliage/SM_shrub_01.SM_shrub_01", "min_road_dist": 3.0, "peak_dist": 6.5, "falloff": 25.0, "density": 2.4, "scale": [0.7, 1.4], "min_spacing": 1.8, "cull_start": 90.0, "cull_end": 150.0, "max_count": 5000},
+    {"id": "shrub_02", "kind": "bush", "mesh": "/Game/Foliage/SM_shrub_02.SM_shrub_02", "min_road_dist": 3.5, "peak_dist": 7.0, "falloff": 25.0, "density": 1.6, "scale": [0.7, 1.3], "min_spacing": 1.8, "cull_start": 90.0, "cull_end": 150.0, "max_count": 3500},
+    {"id": "grass_01", "kind": "grass", "mesh": "/Game/Foliage/SM_grass_01.SM_grass_01", "min_road_dist": 1.2, "peak_dist": 2.6, "falloff": 18.0, "density": 24.0, "scale": [0.8, 1.5], "min_spacing": 0.0, "cull_start": 50.0, "cull_end": 80.0, "max_count": 30000},
+    {"id": "grass_02", "kind": "grass", "mesh": "/Game/Foliage/SM_grass_02.SM_grass_02", "min_road_dist": 1.6, "peak_dist": 4.0, "falloff": 15.0, "density": 8.0, "scale": [0.8, 1.3], "min_spacing": 0.0, "cull_start": 55.0, "cull_end": 90.0, "max_count": 12000}
+  ]
+}

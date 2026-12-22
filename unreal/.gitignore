@@ -18,3 +18,7 @@ DriftGame/Content/DriftData/Cars/ac_*.json
 DriftGame/Content/DriftData/SelectedCar.txt
 # Chrono car files made from AC cars by drift-sim/tools/ac_to_chrono.py
 DriftGame/Content/DriftData/ChronoCars/
+
+# Foliage sources (CC0 Poly Haven textures + our generated GLBs) and imported foliage assets
+DriftGame/SourceAssets/
+DriftGame/Content/Foliage/

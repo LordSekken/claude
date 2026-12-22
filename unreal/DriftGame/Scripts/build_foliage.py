@@ -1,0 +1,231 @@
+"""Imports our roadside foliage meshes and makes their wind materials (run once, re-run after regenerating).
+
+First build the sources with Python (downloads CC0 Poly Haven textures, writes low-poly GLBs):
+    py -3.13 "<project>/Scripts/make_foliage_assets.py"
+Then in Unreal (Output Log Cmd box, or headless):
+    py "<project>/Scripts/build_foliage.py"
+
+Imports <project>/SourceAssets/Foliage/meshes/*.glb into /Game/Foliage as SM_<name>, imports the
+leaf/grass/bark textures into /Game/Foliage/Textures, and builds the materials:
+  M_FoliageLeaves  masked, two-sided foliage, wind sway in World Position Offset
+  M_FoliageGrass   same, stronger sway (grass/shrub cards)
+  M_Bark           opaque bark for tree trunks (no wind)
+Re-running replaces the meshes and materials. build_track_level.py then instances them from the
+track's foliage_points.json.
+"""
+import os
+import sys
+
+import unreal
+
+PROJECT = unreal.Paths.convert_relative_path_to_full(unreal.Paths.project_dir())
+SRC = os.path.join(PROJECT, "SourceAssets", "Foliage")
+MESH_SRC = os.path.join(SRC, "meshes")
+DEST = "/Game/Foliage"
+TEX_DEST = DEST + "/Textures"
+
+asset_tools = unreal.AssetToolsHelpers.get_asset_tools()
+eal = unreal.EditorAssetLibrary
+mel = unreal.MaterialEditingLibrary
+
+
+def log(msg):
+    unreal.log("[DriftGame] " + msg)
+
+
+def import_texture(path, name):
+    existing = TEX_DEST + "/" + name
+    if eal.does_asset_exist(existing):
+        eal.delete_asset(existing)
+    task = unreal.AssetImportTask()
+    task.set_editor_property("filename", path)
+    task.set_editor_property("destination_path", TEX_DEST)
+    task.set_editor_property("destination_name", name)
+    task.set_editor_property("automated", True)
+    task.set_editor_property("replace_existing", True)
+    task.set_editor_property("save", True)
+    asset_tools.import_asset_tasks([task])
+    return eal.load_asset(existing)
+
+
+def set_prop(obj, name, value):
+    try:
+        obj.set_editor_property(name, value)
+    except Exception:
+        pass
+
+
+def make_material(name, tex, masked, wind_cm, wind_speed):
+    path = DEST + "/" + name
+    if eal.does_asset_exist(path):
+        eal.delete_asset(path)
+    mat = asset_tools.create_asset(name, DEST, unreal.Material, unreal.MaterialFactoryNew())
+    E = unreal
+    node = lambda cls, x, y: mel.create_material_expression(mat, cls, x, y)
+    link = mel.connect_material_expressions
+    if masked:
+        set_prop(mat, "blend_mode", E.BlendMode.BLEND_MASKED)
+        set_prop(mat, "two_sided", True)
+        set_prop(mat, "shading_model", E.MaterialShadingModel.MSM_TWO_SIDED_FOLIAGE)
+        set_prop(mat, "opacity_mask_clip_value", 0.35)
+    set_prop(mat, "used_with_instanced_static_meshes", True)
+
+    ts = node(E.MaterialExpressionTextureSample, -900, -100)
+    ts.set_editor_property("texture", tex)
+    ts.set_editor_property("sampler_type", E.MaterialSamplerType.SAMPLERTYPE_COLOR)
+    if masked:
+        # Darken slightly so the photo scans match the level's lighting.
+        tint = node(E.MaterialExpressionMultiply, -600, -150)
+        tint.set_editor_property("const_b", 0.92)
+        link(ts, "RGB", tint, "A")
+        mel.connect_material_property(tint, "", E.MaterialProperty.MP_BASE_COLOR)
+        mel.connect_material_property(ts, "A", E.MaterialProperty.MP_OPACITY_MASK)
+        rough = node(E.MaterialExpressionConstant, -600, 100)
+        rough.set_editor_property("r", 0.72)
+        mel.connect_material_property(rough, "", E.MaterialProperty.MP_ROUGHNESS)
+        spec = node(E.MaterialExpressionConstant, -600, 200)
+        spec.set_editor_property("r", 0.25)
+        mel.connect_material_property(spec, "", E.MaterialProperty.MP_SPECULAR)
+    else:
+        mel.connect_material_property(ts, "RGB", E.MaterialProperty.MP_BASE_COLOR)
+        rough = node(E.MaterialExpressionConstant, -600, 100)
+        rough.set_editor_property("r", 0.85)
+        mel.connect_material_property(rough, "", E.MaterialProperty.MP_ROUGHNESS)
+
+    if wind_cm > 0.0:
+        # Wind: two travelling sine waves (world position + time) sway the card sideways and a little back.
+        # World Position is in cm; 1/scale gives a ~12 m and ~20 m gust wavelength.
+        wp = node(E.MaterialExpressionWorldPosition, -1500, 600)
+        wm = node(E.MaterialExpressionComponentMask, -1350, 600)
+        wm.set_editor_property("r", True)
+        wm.set_editor_property("g", True)
+        wm.set_editor_property("b", False)
+        wm.set_editor_property("a", False)
+        link(wp, "", wm, "")
+        mask_x = node(E.MaterialExpressionComponentMask, -1200, 600)
+        mask_x.set_editor_property("r", True); mask_x.set_editor_property("g", False); mask_x.set_editor_property("b", False); mask_x.set_editor_property("a", False)
+        mask_y = node(E.MaterialExpressionComponentMask, -1200, 720)
+        mask_y.set_editor_property("r", False); mask_y.set_editor_property("g", True); mask_y.set_editor_property("b", False); mask_y.set_editor_property("a", False)
+        link(wm, "", mask_x, "")
+        link(wm, "", mask_y, "")
+        time = node(E.MaterialExpressionTime, -1500, 420)
+
+        def wave(pos_node, pos_freq, pos_phase, time_freq, y):
+            pm = node(E.MaterialExpressionMultiply, -1050, y)
+            pm.set_editor_property("const_b", pos_freq)
+            link(pos_node, "", pm, "A")
+            pa = node(E.MaterialExpressionAdd, -900, y)
+            pa.set_editor_property("const_b", pos_phase)
+            link(pm, "", pa, "A")
+            tm = node(E.MaterialExpressionMultiply, -1050, y + 80)
+            tm.set_editor_property("const_b", time_freq)
+            link(time, "", tm, "A")
+            ta = node(E.MaterialExpressionAdd, -900, y + 80)
+            link(pa, "", ta, "A")
+            link(tm, "", ta, "B")
+            s = node(E.MaterialExpressionSine, -750, y + 40)
+            link(ta, "", s, "")
+            return s
+
+        w1 = wave(mask_x, 0.0045, 0.7, wind_speed, 560)
+        w2 = wave(mask_y, 0.0031, 2.1, wind_speed * 0.83, 760)
+        mix = node(E.MaterialExpressionMultiply, -600, 640)
+        link(w1, "", mix, "A")
+        link(w2, "", mix, "B")
+        amp = node(E.MaterialExpressionMultiply, -450, 640)
+        amp.set_editor_property("const_b", wind_cm)
+        link(mix, "", amp, "A")
+        dirv = node(E.MaterialExpressionConstant3Vector, -450, 780)
+        dirv.set_editor_property("constant", E.LinearColor(1.0, 0.55, 0.0, 0.0))
+        wpo = node(E.MaterialExpressionMultiply, -250, 700)
+        link(amp, "", wpo, "A")
+        link(dirv, "", wpo, "B")
+        # MP_WorldPositionOffset is hidden from the Material Editing Library's Python enum; our editor
+        # module's helper connects it (the node graph above is authored here in Python).
+        lib = getattr(E, "DriftEditorLibrary", None)
+        if lib is not None and lib.connect_world_position_offset(mat, wpo):
+            pass
+        else:
+            unreal.log_warning("[DriftGame] wind not connected on %s (DriftEditorLibrary missing or failed)" % name)
+
+    mel.recompile_material(mat)
+    eal.save_loaded_asset(mat)
+    return mat
+
+
+def make_materials():
+    leaf_tex = eal.load_asset(TEX_DEST + "/T_leaf_atlas")
+    grass_tex = eal.load_asset(TEX_DEST + "/T_grass_atlas")
+    bark_tex = eal.load_asset(TEX_DEST + "/T_bark")
+    mats = {}
+    mats["leaves"] = make_material("M_FoliageLeaves", leaf_tex, True, 5.0, 1.6)
+    mats["grass"] = make_material("M_FoliageGrass", grass_tex, True, 7.5, 2.3)
+    mats["bark"] = make_material("M_Bark", bark_tex, False, 0.0, 0.0)
+    mats["shrub"] = mats["leaves"]
+    return mats
+
+
+def import_mesh(glb, name, mats):
+    path = DEST + "/" + name
+    if eal.does_asset_exist(path):
+        eal.delete_asset(path)
+    task = unreal.AssetImportTask()
+    task.set_editor_property("filename", glb)
+    task.set_editor_property("destination_path", DEST)
+    task.set_editor_property("destination_name", name)
+    task.set_editor_property("automated", True)
+    task.set_editor_property("replace_existing", True)
+    task.set_editor_property("save", True)
+    asset_tools.import_asset_tasks([task])
+    mesh = eal.load_asset(path)
+    if mesh is None:
+        unreal.log_warning("[DriftGame] foliage: import of %s produced no mesh at %s" % (glb, path))
+        return None
+    try:
+        unreal.get_editor_subsystem(unreal.StaticMeshEditorSubsystem).remove_collisions(mesh)
+    except Exception:
+        pass
+    try:
+        s = mesh.get_editor_property("nanite_settings")
+        s.set_editor_property("enabled", False)
+        mesh.set_editor_property("nanite_settings", s)
+    except Exception:
+        pass
+    names = []
+    try:
+        for m in mesh.get_editor_property("static_materials"):
+            names.append(str(m.get_editor_property("material_slot_name")))
+    except Exception:
+        names = []
+    # The GLB has one primitive per material: "leaves" cards first, "bark" trunk second on trees.
+    for i, slot in enumerate(names):
+        key = "bark" if "bark" in slot.lower() else ("grass" if "grass" in name else "leaves")
+        mat = mats.get(key)
+        if mat:
+            mesh.set_material(i, mat)
+    if not names:
+        mesh.set_material(0, mats["grass"] if "grass" in name else mats["leaves"])
+    eal.save_loaded_asset(mesh)
+    log("foliage mesh %s: %s" % (name, ", ".join(names) if names else "1 slot"))
+    return mesh
+
+
+def main():
+    if not os.path.isdir(MESH_SRC):
+        unreal.log_error("[DriftGame] no %s - run Scripts/make_foliage_assets.py with Python 3 first" % MESH_SRC)
+        return
+    for png, tex in (("leaf_atlas.png", "T_leaf_atlas"), ("grass_atlas.png", "T_grass_atlas"), ("bark.png", "T_bark")):
+        p = os.path.join(SRC, png)
+        if os.path.exists(p):
+            import_texture(p, tex)
+    mats = make_materials()
+    count = 0
+    for f in sorted(os.listdir(MESH_SRC)):
+        if f.lower().endswith(".glb"):
+            if import_mesh(os.path.join(MESH_SRC, f), os.path.splitext(f)[0], mats):
+                count += 1
+    log("foliage ready: %d meshes in %s" % (count, DEST))
+
+
+if __name__ == "__main__":
+    main()

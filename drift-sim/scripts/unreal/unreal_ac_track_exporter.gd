@@ -37,6 +37,7 @@ static func export_track(track_path: String, out_dir: String, track_name := "", 
 		if track_name == "":
 			track_name = track_path.rstrip("/").get_file() + ("" if pkg.layout == "" else "_" + str(pkg.layout))
 	var physics_only: bool = opts.get("physics_only", false)
+	var foliage: bool = opts.get("foliage", true)
 	var id := JsonUtil.slugify(track_name)
 
 	UnrealCarExporter.texture_is_colour = true
@@ -51,6 +52,8 @@ static func export_track(track_path: String, out_dir: String, track_name := "", 
 	var warnings: Array = []
 	var road_tris := PackedVector3Array()   # road surface triangles, for a spawn when there is no usable start
 	var wall_tris := PackedVector3Array()
+	var fol_road := PackedVector3Array()     # everything paved (road, kerbs, pavement, pit lane): no vegetation on it
+	var fol_ground := PackedVector3Array()   # grass, dirt, sand, gravel: where vegetation may grow
 	for model: Dictionary in models:
 		var kr := Kn5Loader.load_model(model.path, "", false)
 		if not kr.ok:
@@ -97,6 +100,11 @@ static func export_track(track_path: String, out_dir: String, track_name := "", 
 		var spawn_road: Array = (surfaces.get("ROAD", []) + surfaces.get("ROAD_HIDDEN", [])).filter(func(m: MeshInstance3D) -> bool: return not _is_pit(m, pkg.get("surfaces", {})))
 		road_tris.append_array(RoadSpawn.collect(spawn_road, root, model.position))
 		wall_tris.append_array(RoadSpawn.collect(surfaces.get("WALL", []) + surfaces.get("WALL_HIDDEN", []), root, model.position))
+		if foliage:
+			for k in ["ROAD", "ROAD_HIDDEN", "KERB", "KERB_HIDDEN", "CONCRETE", "CONCRETE_HIDDEN"]:
+				fol_road.append_array(RoadSpawn.collect(surfaces.get(k, []), root, model.position))
+			for k in ["GRASS", "GRASS_HIDDEN", "DIRT", "DIRT_HIDDEN", "SAND", "SAND_HIDDEN", "GRAVEL", "GRAVEL_HIDDEN"]:
+				fol_ground.append_array(RoadSpawn.collect(surfaces.get(k, []), root, model.position))
 		# Spawn at the pit (the start grid if there is no pit box); the best-ranked dummy over all files wins.
 		var ranks := ["AC_PIT_0", "AC_START_0", "AC_HOTLAP_START_0"]
 		for r in ranks.size():
@@ -175,11 +183,28 @@ static func export_track(track_path: String, out_dir: String, track_name := "", 
 		return {"ok": false, "message": "glTF export failed (error %d)" % err}
 	if line != null:
 		line.save_json(dir.path_join("racing_line.json"))
+	var foliage_counts := {}
+	if foliage and fol_road.size() >= 9 and fol_ground.size() >= 9:
+		var species_doc: Variant = JsonUtil.load_file("res://data/foliage/foliage_species.json")
+		if species_doc is Dictionary:
+			var species: Array = species_doc.species
+			var placed := FoliageScatter.scatter(fol_road, wall_tris, fol_ground, species, hash(id))
+			var table := []
+			for sp: Dictionary in species:
+				foliage_counts[sp.id] = (placed[sp.id] as Array).size()
+				table.append({"id": sp.id, "kind": sp.kind, "mesh": sp.mesh, "cull_start": sp.cull_start, "cull_end": sp.cull_end})
+			JsonUtil.save_file(dir.path_join("foliage_points.json"), {
+				"format": "drift_lab_foliage_1", "frame": "glb", "columns": ["x", "y", "z", "yaw_deg", "scale"],
+				"species": table, "instances": placed})
+		else:
+			warnings.append("no foliage species table: no vegetation scattered")
+	elif foliage:
+		warnings.append("no vegetation scattered: the track has no grass/dirt/sand ground or no road")
 	JsonUtil.save_file(dir.path_join("track.json"), {
 		"format": "drift_lab_unreal_track_1", "id": id, "name": track_name,
 		"source": "assetto_corsa", "keep_materials": true, "meshes": counts,
 		"layout": str(pkg.get("layout", "")), "models": models.map(func(m: Dictionary) -> String: return m.file),
-		"surfaces": pkg.get("surfaces", {}), "racing_line": line != null, "spawn": spawn_source, "warnings": warnings,
+		"surfaces": pkg.get("surfaces", {}), "racing_line": line != null, "spawn": spawn_source, "foliage": foliage_counts, "warnings": warnings,
 	})
 	return {"ok": phys > 0, "id": id, "counts": counts, "warnings": warnings,
 		"message": "Exported %s to %s (%s)%s" % [track_name, dir, counts, "" if warnings.is_empty() else " WARNINGS: " + "; ".join(warnings)]}

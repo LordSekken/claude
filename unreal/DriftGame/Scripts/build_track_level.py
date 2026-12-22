@@ -361,6 +361,71 @@ def add_sky(eas):
     ppv.set_editor_property("unbound", True)
 
 
+def place_foliage(eas, folder):
+    """Instances the track's roadside vegetation from foliage_points.json (Drift Lab's FoliageScatter).
+
+    Each species is one InstancedStaticMeshActor drawing a few dozen-triangle card mesh from /Game/Foliage
+    (built by Scripts/make_foliage_assets.py + Scripts/build_foliage.py); a missing mesh skips that species
+    with a warning, so a level builds fine without the foliage assets. Points are in the exported glTF
+    frame: (x, y up, z) metres -> Unreal (x, z, y) * 100 cm, yaw flips with the handedness, scale x100."""
+    path = os.path.join(folder, "foliage_points.json")
+    if not os.path.exists(path):
+        log("no foliage_points.json in %s - no vegetation placed" % folder)
+        return
+    try:
+        with open(path) as f:
+            data = json.load(f)
+    except Exception as e:
+        unreal.log_warning("[DriftGame] foliage_points.json unreadable (%s)" % e)
+        return
+    rows_by_species = data.get("instances", {})
+    total = 0
+    placed = []
+    for sp in data.get("species", []):
+        sid = sp.get("id", "")
+        rows = rows_by_species.get(sid, [])
+        if not rows:
+            continue
+        mesh_path = sp.get("mesh", "")
+        if not mesh_path or not eal.does_asset_exist(mesh_path):
+            unreal.log_warning("[DriftGame] foliage %s skipped: %s is not imported (run Scripts/build_foliage.py)" % (sid, mesh_path))
+            continue
+        mesh = eal.load_asset(mesh_path)
+        if not isinstance(mesh, unreal.StaticMesh):
+            unreal.log_warning("[DriftGame] foliage %s skipped: %s is not a static mesh" % (sid, mesh_path))
+            continue
+        cls = unreal.load_class(None, "/Script/DriftGame.DriftFoliageActor")
+        if cls is None:
+            unreal.log_warning("[DriftGame] foliage %s skipped: DriftFoliageActor class not found (rebuild DriftGame)" % sid)
+            continue
+        actor = eas.spawn_actor_from_class(cls, unreal.Vector(0, 0, 0), unreal.Rotator())
+        actor.set_actor_label("Foliage_" + sid)
+        ism = actor.get_editor_property("instances")
+        ism.set_static_mesh(mesh)
+        ism.set_collision_profile_name("NoCollision")
+        cull_start = float(sp.get("cull_start", 0.0)) * 100.0
+        cull_end = float(sp.get("cull_end", 0.0)) * 100.0
+        if cull_end > cull_start:
+            try:
+                ism.set_cull_distances(int(cull_start), int(cull_end))
+            except Exception:
+                pass
+        xforms = []
+        for row in rows:
+            x, y, z, yaw, s = float(row[0]), float(row[1]), float(row[2]), float(row[3]), float(row[4])
+            t = unreal.Transform()
+            t.translation = unreal.Vector(x * 100.0, z * 100.0, y * 100.0)
+            # Unreal 5.5's Transform.rotation is a quaternion (yaw about +Z, flipped by the handedness change).
+            yr = math.radians(-yaw) * 0.5
+            t.rotation = unreal.Quat(x=0.0, y=0.0, z=math.sin(yr), w=math.cos(yr))
+            t.scale3d = unreal.Vector(s * 100.0, s * 100.0, s * 100.0)
+            xforms.append(t)
+        ism.add_instances(xforms, False, False)
+        total += len(xforms)
+        placed.append("%s %d" % (sid, len(xforms)))
+    log("foliage placed: %d instances (%s)" % (total, ", ".join(placed) if placed else "none"))
+
+
 def set_default_map(level_path):
     ini = os.path.join(PROJECT, "Config", "DefaultEngine.ini")
     with open(ini) as f:
@@ -416,7 +481,12 @@ def build(folder):
         surf = surface_of(name)
         if surf:
             comp.component_tags = [unreal.Name(surf)]
-            mat = None if keep_materials else material_for(surf)
+            # AC tracks keep their own kerb/wall/detail textures, but the road gets our world-projected
+            # asphalt (normal + roughness, three tiling scales so it never visibly repeats) unless
+            # track.json sets "road_material": false.
+            override_road = (keep_materials and surf == "asphalt" and "HIDDEN" not in upper and "PIT" not in upper
+                             and info.get("road_material", True))
+            mat = material_for(surf) if (not keep_materials or override_road) else None
             if mat:
                 for i in range(comp.get_num_materials()):
                     comp.set_material(i, mat)
@@ -428,6 +498,7 @@ def build(folder):
         unreal.log_warning("[DriftGame] no START markers - placing PlayerStart at the origin")
         spawn(eas, unreal.PlayerStart, unreal.Vector(0, 0, 200))
     add_sky(eas)
+    place_foliage(eas, folder)
     try:
         world = unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem).get_editor_world()
         world.get_world_settings().set_editor_property("default_game_mode", unreal.load_class(None, "/Script/DriftGame.DriftGameMode"))

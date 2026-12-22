@@ -201,6 +201,10 @@ private:
 	FVector SteerAxis = FVector::ForwardVector;   // Unreal frame, through the steering wheel hub
 	double SteerRatio = 8.0;          // steering wheel turns per road-wheel turn
 	FRotator ChaseRotation = FRotator::ZeroRotator;
+	// Wheels are drawn where the car model has them (spec model.visual_track_f/r, half track in m; 0 = use the physics
+	// track). AC's physics TRACK can be wider than the body (BDC Miata: 1.625 / 1.535 against a model of 1.49 / 1.40).
+	double VisualHalfTrack[2] = {0.0, 0.0};
+	FVector VisualHubOffset(int32 Index) const;   // DriftCore frame -> Unreal frame shift of the wheel centre, cm
 	FDriftRacingLine Line;       // Tracks/<map>/racing_line.json, loaded once in StartLocal
 	int32 LineIndex = 0;
 	double LineDistance = 0.0;   // m from the car to the line

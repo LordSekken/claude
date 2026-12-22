@@ -12,6 +12,11 @@
 				"Engine",
 				"EnhancedInput"
 			]
+		},
+		{
+			"Name": "DriftGameEditor",
+			"Type": "Editor",
+			"LoadingPhase": "Default"
 		}
 	],
 	"Plugins": [

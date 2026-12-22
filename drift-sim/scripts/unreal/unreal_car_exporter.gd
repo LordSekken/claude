@@ -56,13 +56,24 @@ static func export_car(car_dir: String, project_dir: String, skin := "", base_bu
 		pivots["STEER"] = st.origin + offset
 		steer_axis = st.basis.z.normalized()
 
+	# Wheels: AC's wheel meshes sit tilted by the car's static camber (BDC Miata front 4.6 deg, rear 0.8), but the game
+	# spins a wheel about the body X axis, so a tilted mesh wobbles as it turns. Turn each wheel's mesh (and its hub
+	# carrier SUSP_*, so they stay together) so the axle lies exactly along X; the game adds the camber back at run time.
+	var untilt := {}
+	var camber_deg := {}
+	for w: String in WHEELS:
+		var t := axle_untilt(groups["WHEEL_" + w], root)
+		untilt["WHEEL_" + w] = t.basis
+		untilt["SUSP_" + w] = t.basis
+		camber_deg[w] = snappedf(t.camber_deg * (1.0 if w.begins_with("L") else -1.0), 0.01)   # + = top out on either side
+
 	var out := Node3D.new()
 	out.name = id
 	var tex_cache := {}
 	var counts := {}
 	var body_mesh: ArrayMesh = null
 	for g: String in groups:
-		var mesh := _merge(groups[g], root, offset, pivots.get(g, Vector3.ZERO), tex_cache)
+		var mesh := _merge(groups[g], root, offset, pivots.get(g, Vector3.ZERO), tex_cache, untilt.get(g, Basis()))
 		if mesh == null:
 			continue
 		var mi := MeshInstance3D.new()
@@ -110,6 +121,11 @@ static func export_car(car_dir: String, project_dir: String, skin := "", base_bu
 		"steer_pivot": _arr(pivots.get("STEER", Vector3.ZERO)),
 		"steer_axis": _arr(steer_axis),
 		"has_steer": pivots.has("STEER"),
+		# Where the model draws its wheels (its pivots). AC's physics TRACK can be wider than the body (BDC kit:
+		# 1.625 / 1.535 against a model of 1.49 / 1.40), so the game draws the wheels here, not at the physics track.
+		"visual_track_f": snappedf(model.geo.track_f, 0.0001),
+		"visual_track_r": snappedf(model.geo.track_r, 0.0001),
+		"wheel_rest_camber_deg": camber_deg,
 		"hood_cam": _arr(hood_cam),
 		"parts": counts.keys(),
 	}
@@ -148,15 +164,54 @@ static func _gather(n: Node, root: Node3D, group: String, owners: Dictionary, gr
 		_gather(c, root, g, owners, groups)
 
 
+## The rotation that puts a wheel's axle exactly along the body X axis. The axle is the direction the wheel's
+## vertices spread least along (a wheel is a disc: ~0.25 m wide, ~0.56 m across), found as the smallest-spread
+## eigenvector of the vertices' covariance. -> {basis, camber_deg} (camber + = top out, from the body-frame tilt about Z).
+static func axle_untilt(nodes: Array, root: Node3D) -> Dictionary:
+	var pts := PackedVector3Array()
+	for mi: MeshInstance3D in nodes:
+		var xf := AcCarModel._rel(mi, root)
+		for v in mi.mesh.get_faces():
+			pts.append(xf * v)
+	if pts.size() < 12:
+		return {"basis": Basis(), "camber_deg": 0.0}
+	var mean := Vector3.ZERO
+	for p in pts:
+		mean += p
+	mean /= float(pts.size())
+	var c := [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]   # xx, xy, xz, yy, yz, zz
+	for p in pts:
+		var d := p - mean
+		c[0] += d.x * d.x
+		c[1] += d.x * d.y
+		c[2] += d.x * d.z
+		c[3] += d.y * d.y
+		c[4] += d.y * d.z
+		c[5] += d.z * d.z
+	var tr: float = c[0] + c[3] + c[5]
+	# Power iteration on (tr I - C): its biggest eigenvector is C's smallest.
+	var a := Vector3.RIGHT
+	for _i in 60:
+		var n := Vector3(tr * a.x - (c[0] * a.x + c[1] * a.y + c[2] * a.z), tr * a.y - (c[1] * a.x + c[3] * a.y + c[4] * a.z), tr * a.z - (c[2] * a.x + c[4] * a.y + c[5] * a.z))
+		a = n.normalized()
+	if a.x < 0.0:
+		a = -a
+	if a.dot(Vector3.RIGHT) < 0.9:   # not a disc we understand: leave it alone
+		return {"basis": Basis(), "camber_deg": 0.0}
+	var q := Quaternion(a, Vector3.RIGHT)
+	var tilt_z := rad_to_deg(atan2(a.y, a.x))   # + = the axle's outer end is up (local +X side)
+	return {"basis": Basis(q), "camber_deg": tilt_z}
+
+
 ## Merges a group's meshes into one mesh, one surface per material, with
 ## vertices in the body frame minus the group's pivot.
-static func _merge(nodes: Array, root: Node3D, offset: Vector3, pivot: Vector3, tex_cache: Dictionary) -> ArrayMesh:
+static func _merge(nodes: Array, root: Node3D, offset: Vector3, pivot: Vector3, tex_cache: Dictionary, untilt := Basis()) -> ArrayMesh:
 	if nodes.is_empty():
 		return null
 	var by_mat := {}  # material -> SurfaceTool
 	var order: Array = []
 	for mi: MeshInstance3D in nodes:
-		var xf := Transform3D(Basis(), offset - pivot) * AcCarModel._rel(mi, root)
+		var xf := Transform3D(untilt, Vector3.ZERO) * Transform3D(Basis(), offset - pivot) * AcCarModel._rel(mi, root)
 		for s in mi.mesh.get_surface_count():
 			if mi.mesh.surface_get_primitive_type(s) != Mesh.PRIMITIVE_TRIANGLES:
 				continue

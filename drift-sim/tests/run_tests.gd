@@ -29,6 +29,7 @@ func _init() -> void:
 	test_ac_track_package()
 	test_ac_fast_lane()
 	test_road_spawn()
+	test_foliage_scatter()
 	test_unreal_export()
 	await test_agent_tools()
 	test_kn5()
@@ -460,6 +461,65 @@ func test_road_spawn() -> void:
 		var heading := -cx.basis.z
 		check(absf(heading.dot(Vector3.RIGHT)) > 0.95 and absf(cx.origin.z) <= 4.0, "road spawn (clear): on the road, along it (%s at %s)" % [heading, cx.origin])
 		check(c.run >= 60.0, "road spawn (clear): picks a long free run (%.0f m), not the 20 m to the wall" % c.run)
+
+
+func _quad(x0: float, x1: float, z0: float, z1: float, y := 0.0) -> PackedVector3Array:
+	var a := Vector3(x0, y, z0)
+	var b := Vector3(x1, y, z0)
+	var c := Vector3(x1, y, z1)
+	var d := Vector3(x0, y, z1)
+	return PackedVector3Array([a, b, c, a, c, d])
+
+
+func test_foliage_scatter() -> void:
+	# A road along X (z -4..4), grass either side out to 80 m, a wall at z = -10, and a vertical (too steep) patch.
+	var road := _quad(0, 300, -4, 4)
+	var ground := PackedVector3Array()
+	ground.append_array(_quad(0, 300, 4, 80))
+	ground.append_array(_quad(0, 300, -80, -4))
+	var steep := PackedVector3Array([Vector3(150, 0, 30), Vector3(170, 0, 30), Vector3(170, 10, 30), Vector3(150, 0, 30), Vector3(170, 10, 30), Vector3(150, 10, 30)])
+	ground.append_array(steep)
+	var walls := PackedVector3Array([Vector3(0, 0, -10), Vector3(300, 0, -10), Vector3(300, 3, -10), Vector3(0, 0, -10), Vector3(300, 3, -10), Vector3(0, 3, -10)])
+	var species := [
+		{"id": "tree", "kind": "tree", "mesh": "m", "min_road_dist": 7.0, "peak_dist": 14.0, "falloff": 20.0, "density": 1.0, "scale": [0.8, 1.2], "min_spacing": 5.0, "cull_start": 100, "cull_end": 200, "max_count": 100000},
+		{"id": "grass", "kind": "grass", "mesh": "m", "min_road_dist": 1.2, "peak_dist": 2.5, "falloff": 15.0, "density": 20.0, "scale": [0.8, 1.2], "min_spacing": 0.0, "cull_start": 40, "cull_end": 60, "max_count": 500},
+	]
+	var r := FoliageScatter.scatter(road, walls, ground, species, 7)
+	var trees: Array = r.tree
+	var grass: Array = r.grass
+	check(trees.size() > 100, "foliage: trees are scattered (%d)" % trees.size())
+	var min_road := 1e9
+	var near := 0
+	var far := 0
+	var wall_clash := 0
+	var steep_hits := 0
+	for t: Array in trees:
+		min_road = minf(min_road, absf(float(t[2])) - 4.0)
+		var d := absf(float(t[2])) - 4.0
+		if d >= 7.0 and d < 21.0:
+			near += 1
+		elif d >= 49.0 and d < 63.0:
+			far += 1
+		if absf(float(t[2]) + 10.0) < 1.0:
+			wall_clash += 1
+		if absf(float(t[2]) - 30.0) < 0.5 and float(t[0]) > 149.0 and float(t[0]) < 171.0:
+			steep_hits += 1
+	check(min_road >= 5.0, "foliage: no tree on or beside the road (closest %.1f m from its edge, min 7 m minus the 2 m grid)" % min_road)
+	check(near > far * 3, "foliage: dense near the road, thinning with distance (%d in 7-21 m, %d in 49-63 m)" % [near, far])
+	check(wall_clash == 0, "foliage: nothing inside the wall clearance")
+	check(steep_hits == 0, "foliage: nothing on the vertical patch")
+	var spacing_ok := true
+	for i in mini(trees.size(), 300):
+		for j in range(i + 1, mini(trees.size(), 300)):
+			if Vector2(float(trees[i][0]) - float(trees[j][0]), float(trees[i][2]) - float(trees[j][2])).length() < 4.95:
+				spacing_ok = false
+	check(spacing_ok, "foliage: trees keep their minimum spacing")
+	check(grass.size() == 500, "foliage: max_count caps a species (%d)" % grass.size())
+	var again := FoliageScatter.scatter(road, walls, ground, species, 7)
+	check(JSON.stringify(again.tree) == JSON.stringify(trees), "foliage: same seed, same placement")
+	var other := FoliageScatter.scatter(road, walls, ground, species, 8)
+	check(JSON.stringify(other.tree) != JSON.stringify(trees), "foliage: a different seed gives a different placement")
+	check(FoliageScatter.scatter(PackedVector3Array(), walls, ground, species).is_empty(), "foliage: no road = nothing, not a crash")
 
 
 func test_agent_tools() -> void:

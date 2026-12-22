@@ -240,6 +240,8 @@ void ADriftCarPawn::LoadSpec()
 				const drift::JsonValue& M = S["model"];
 				ModelId = UTF8_TO_TCHAR(M.Str("id", "").c_str());
 				SteerRatio = M.Num("steer_ratio", 0.0);
+				VisualHalfTrack[0] = M.Num("visual_track_f", 0.0) * 0.5;
+				VisualHalfTrack[1] = M.Num("visual_track_r", 0.0) * 0.5;
 				const drift::JsonValue& P = M["steer_pivot"];
 				const drift::JsonValue& A = M["steer_axis"];
 				if (M.Bool("has_steer", false) && P.IsArray() && P.arr.size() == 3 && A.IsArray() && A.arr.size() == 3)
@@ -341,6 +343,19 @@ bool ADriftCarPawn::LoadModel(const FString& ModelId)
 	SteerMesh->SetStaticMesh(Part(TEXT("STEER")));
 	UE_LOG(LogDrift, Log, TEXT("Using car model /Game/Cars/%s"), *ModelId);
 	return true;
+}
+
+FVector ADriftCarPawn::VisualHubOffset(int32 Index) const
+{
+	// Wheels 0..3 = LF, RF, LR, RR; DriftCore +X is to the right. Shift the drawn wheel to the model's own track.
+	const double Half = VisualHalfTrack[Index / 2];
+	if (Half <= 0.0 || !Vehicle)
+	{
+		return FVector::ZeroVector;
+	}
+	const double PhysHalf = (Index / 2 == 0 ? Vehicle->Spec().track_f : Vehicle->Spec().track_r) * 0.5;
+	const double Side = (Index % 2 == 0) ? -1.0 : 1.0;
+	return DriftUE::Dir(drift::Vec3(Side * (Half - PhysHalf), 0.0, 0.0)) * 100.0;
 }
 
 void ADriftCarPawn::ResetCar(const FVector& Location, float Yaw)
@@ -733,10 +748,13 @@ void ADriftCarPawn::SyncVisuals(float DeltaSeconds)
 	for (int32 I = 0; I < 4; ++I)
 	{
 		const drift::WheelState& W = Vehicle->Wheel(I);
-		WheelHubs[I]->SetRelativeLocation(DriftUE::Pos(Vehicle->WheelCenterLocal(I)));
+		WheelHubs[I]->SetRelativeLocation(DriftUE::Pos(Vehicle->WheelCenterLocal(I)) + VisualHubOffset(I));
 		// Hub steers (Unreal yaw + = turn right, same as DriftCore), the wheel
-		// spins inside it (rolling forward is negative pitch).
-		WheelHubs[I]->SetRelativeRotation(FRotator(0.0, FMath::RadiansToDegrees(W.steer), 0.0));
+		// spins inside it (rolling forward is negative pitch). Camber is the hub's roll: the wheel meshes are exported
+		// with their axle exactly along X, so the camber shown is the simulated one. W.camber + = top out; in Unreal a
+		// positive roll leans the top towards +Y (right), so the left wheels take -camber and the right ones +camber.
+		const double CamberDeg = FMath::RadiansToDegrees(W.camber) * (I % 2 == 0 ? -1.0 : 1.0);
+		WheelHubs[I]->SetRelativeRotation(FRotator(0.0, FMath::RadiansToDegrees(W.steer), CamberDeg));
 		WheelMeshes[I]->SetRelativeRotation(FRotator(-FMath::RadiansToDegrees(W.spin), 0.0, 0.0).Quaternion() * WheelMeshBase);
 	}
 	if (bHasModel)
@@ -1074,8 +1092,8 @@ void ADriftCarPawn::ApplyRemote(float DeltaSeconds)
 		const drift::WheelState& W = Vehicle->Wheel(I);
 		RemoteSpin[I] += A->WheelOmega[I] * DeltaSeconds;
 		const drift::Vec3 Centre = W.mount - drift::Vec3(0, W.travel - A->Compression[I], 0);
-		WheelHubs[I]->SetRelativeLocation(DriftUE::Pos(Centre));
-		WheelHubs[I]->SetRelativeRotation(FRotator(0.0, W.front ? Steer : 0.0, 0.0));
+		WheelHubs[I]->SetRelativeLocation(DriftUE::Pos(Centre) + VisualHubOffset(I));
+		WheelHubs[I]->SetRelativeRotation(FRotator(0.0, W.front ? Steer : 0.0, (I % 2 == 0 ? -1.0 : 1.0) * FMath::RadiansToDegrees(W.camber)));
 		WheelMeshes[I]->SetRelativeRotation(FRotator(-FMath::RadiansToDegrees(RemoteSpin[I]), 0.0, 0.0).Quaternion() * WheelMeshBase);
 	}
 	if (bHasModel)
