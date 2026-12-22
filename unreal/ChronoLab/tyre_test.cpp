@@ -12,7 +12,7 @@
 // right, so the restoring Fy is > 0 (left). gamma_iso > 0 = wheel top leaning to the right.
 //
 // Targets (sources):
-//  - peak mu_y at 3 kN within 4% of AC's DY0 + DY1*Fz (the car's AC data; AC is the cross-check), falling with
+//  - peak mu_y at 3 kN within 4% of AC's DY0 + DY1*Fz/2000 (the car's AC data; AC is the cross-check), falling with
 //    load (load sensitivity: every published car tyre, Pacejka TVD 3rd ed. ch. 4).
 //  - peak slip angle 5-12 deg (street / semi-slick car tyres: Milliken RCVD ch. 2; AC FRICTION_LIMIT_ANGLE 12).
 //  - cornering stiffness 0.15-0.45 /deg of Fz (passenger to performance radials, Pacejka TVD table 4.x, Gillespie).
@@ -92,10 +92,16 @@ std::map<std::string, std::map<std::string, std::string>> ReadIni(const std::str
 // Exposes the steady-state MF of a Pac02Tire (protected in Chrono).
 class ProbeTire : public Pac02Tire {
   public:
+    bool eval_keep_temp = false;   // Eval at the current tread temperature instead of T0
     explicit ProbeTire(const std::string& json) : Pac02Tire(json) { SetMFParams(); }
     // alpha: ISO slip angle (> 0: sliding right, restoring Fy > 0). gamma_iso > 0: top leaning right.
-    void Eval(double kappa, double alpha, double Fz, double gamma_iso, double& fx, double& fy) {
+    // speed: ground speed [m/s] for the sliding velocity (the DL_FRIC_* rubber friction law reads it).
+    void Eval(double kappa, double alpha, double Fz, double gamma_iso, double& fx, double& fy, double speed = 15.0) {
         m_states.mu_scale = 1.0;
+        const double vx = speed * std::cos(alpha);
+        m_states.vsx = -kappa * vx;              // ChPac02Tire::Synchronize: vel.x - omega R_eff
+        m_states.vsy = speed * std::sin(alpha);
+        if (!eval_keep_temp) m_states.tread_temp = m_par.DL_FRIC_T0;
         m_states.Fz0_prime = m_par.FNOMIN * m_par.LFZO;
         m_states.dfz0 = (Fz - m_states.Fz0_prime) / m_states.Fz0_prime;
         m_states.Pi0_prime = m_par.IP_NOM * m_par.LIP;
@@ -105,6 +111,28 @@ class ProbeTire : public Pac02Tire {
         CalcFxyMz(Fx, Fy, Mz, kappa, alpha, Fz, -gamma_iso);
         fx = Fx;
         fy = -Fy;   // as ChPac02Tire::Advance reports it (ISO)
+    }
+    bool Friction() const { return m_par.DL_FRIC_FLOOR < 1.0; }
+    bool Thermal() const { return m_par.DL_THERM_ON > 0.5; }
+    double T0() const { return m_par.DL_FRIC_T0; }
+    double Tread() const { return m_states.tread_temp; }
+    double Core() const { return m_states.core_temp; }
+    void SetTemps(double tread, double core) { m_states.tread_temp = tread; m_states.core_temp = core; }
+    // Runs the heat model for `secs` at a fixed slip / load / speed (1 ms steps, as in the car).
+    void Heat(double secs, double kappa, double alpha, double Fz, double speed) {
+        const double dt = 0.001;
+        m_data.normal_force = Fz;
+        for (double t = 0; t < secs; t += dt) {
+            m_states.vx = speed * std::cos(alpha);
+            m_states.vsx = -kappa * m_states.vx;
+            m_states.vsy = speed * std::sin(alpha);
+            m_states.mu_scale = 1.0;
+            m_states.Fz0_prime = m_par.FNOMIN * m_par.LFZO;
+            m_states.dfz0 = (Fz - m_states.Fz0_prime) / m_states.Fz0_prime;
+            double Fx = 0, Fy = 0, Mz = 0;
+            CalcFxyMz(Fx, Fy, Mz, kappa, alpha, Fz, 0.0);
+            StepThermal(dt, Fx, Fy, true);
+        }
     }
     double SigmaA(double Fz) { return CalcSigmaA(Fz); }
     double SigmaK(double Fz) {
@@ -163,13 +191,53 @@ void PartA(ProbeTire& t, const char* name, const Ac& ac) {
     t.Eval(0, 0.5 * kDeg, 3000, 0, fx, fy1);
     const double cs = fy1 / 3000 / 0.5;   // per deg
     if (ac.ok) {
-        const double ac3 = ac.dy0 + ac.dy1 * 3.0;
+        const double ac3 = ac.dy0 + ac.dy1 * 1.5;  // AC: D0 + D1 * Fz / 2000 N
         Check(std::fabs(peak_mu[1] / ac3 - 1) < 0.04, "peak mu_y @3kN / AC (DY0+DY1*Fz)", peak_mu[1] / ac3, "0.96-1.04");
     }
     Check(peak_mu[0] > peak_mu[1] && peak_mu[1] > peak_mu[2], "load sensitivity mu(2kN)-mu(4kN)", peak_mu[0] - peak_mu[2],
           "> 0");
     Check(peak_a[1] >= 5 && peak_a[1] <= 12, "peak slip angle @3kN [deg]", peak_a[1], "5-12");
     Check(cs >= 0.15 && cs <= 0.45, "cornering stiffness @3kN [Fz/deg]", cs, "0.15-0.45");
+    if (t.Friction()) {
+        // Rubber friction law (DL_FRIC_*): peak grip falls mildly with speed (sliding speed at the peak grows
+        // with it) - tyre test-rig data show a few % between ~30 and ~110 km/h, not a cliff.
+        auto peak_at = [&](double v) {
+            double best = 0, fxx, fyy;
+            for (double a = 0.2; a <= 20.0; a += 0.2) {
+                t.Eval(0, a * kDeg, 3000, 0, fxx, fyy, v);
+                best = std::max(best, fyy / 3000);
+            }
+            return best;
+        };
+        const double p8 = peak_at(8.0), p30 = peak_at(30.0);
+        Check(p30 / p8 > 0.90 && p30 / p8 < 1.0, "friction law: peak mu 30 m/s / 8 m/s", p30 / p8, "0.90-1.00");
+        // Temperature window (DL_FRIC_TSHIFT): a tyre 50 C cold or 100 C hot loses grip, but not most of it.
+        t.eval_keep_temp = true;
+        t.SetTemps(t.T0() - 50, t.T0() - 50);
+        const double cold = peak_at(15.0);
+        t.SetTemps(t.T0() + 100, t.T0() + 100);
+        const double hot = peak_at(15.0);
+        t.SetTemps(t.T0(), t.T0());
+        const double warm = peak_at(15.0);
+        t.eval_keep_temp = false;
+        Check(cold / warm > 0.80 && cold / warm < 0.98, "temperature: peak mu 50 C cold / at T0", cold / warm, "0.80-0.98");
+        Check(hot / warm > 0.65 && hot / warm < 0.95, "temperature: peak mu 100 C hot / at T0", hot / warm, "0.65-0.95");
+    }
+    if (t.Thermal()) {
+        // Tyre temperature: a 10 s drift (35 deg, 15 m/s, 3 kN) heats the tread fast (drift tyres smoke within
+        // seconds; surface temperatures well over 100 C), the core far less; a minute rolling straight at 25 m/s
+        // cools the tread most of the way back.
+        t.SetTemps(70, 70);
+        t.Heat(10.0, 0.0, 35 * kDeg, 3000, 15.0);
+        const double tread_hot = t.Tread(), core_hot = t.Core();
+        t.Heat(60.0, 0.0, 0.0, 3000, 25.0);
+        const double tread_cool = t.Tread();
+        std::printf("Tyre temperature: drift 10 s tread %.0f C core %.0f C, then 60 s rolling tread %.0f C\n", tread_hot,
+                    core_hot, tread_cool);
+        Check(tread_hot - 70 > 25 && tread_hot - 70 < 150, "temperature: tread rise in a 10 s drift [C]", tread_hot - 70, "25-150");
+        Check(core_hot - 70 < (tread_hot - 70) * 0.5, "temperature: core lags the tread [C]", core_hot - 70, "< half the tread rise");
+        Check(tread_hot - tread_cool > 15, "temperature: tread cools rolling 60 s [C]", tread_hot - tread_cool, "> 15");
+    }
     Check(f30[1] >= 0.80 && f30[1] <= 0.97, "Fy(30 deg)/peak @3kN", f30[1], "0.80-0.97");
     Check(f60[1] >= 0.70 && f60[1] <= 0.92, "Fy(60 deg)/peak @3kN", f60[1], "0.70-0.92");
     Check(mono[0] && mono[1] && mono[2], "Fy falls monotonically past the peak (2/3/4 kN)", 1.0 * (mono[0] + mono[1] + mono[2]),
@@ -196,7 +264,7 @@ void PartA(ProbeTire& t, const char* name, const Ac& ac) {
     t.Eval(0.002, 0, 3000, 0, fxs, fy);
     t.Eval(1.0, 0, 3000, 0, fxl, fy);
     if (ac.ok) {
-        const double ac3 = ac.dx0 + ac.dx1 * 3.0;
+        const double ac3 = ac.dx0 + ac.dx1 * 1.5;
         Check(std::fabs(pk / 3000 / ac3 - 1) < 0.05, "peak mu_x @3kN / AC (DX0+DX1*Fz)", pk / 3000 / ac3, "0.95-1.05");
     }
     Check(pkk >= 0.06 && pkk <= 0.15, "peak slip ratio", pkk, "0.06-0.15");

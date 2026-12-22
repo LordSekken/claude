@@ -228,7 +228,7 @@ def wishbone(susp, side, half_track, radius, wheel_rate, bump, rebound, hub_mass
 def tir(path, t, spec_t, radius, width, ac_t):
     """Pacejka 2002 (MF 5.2) tyre from AC's tyres.ini + published tyre data.
 
-    Peak grip: mu(Fz) = DY0 + DY1*Fz[kN] (AC, linear load sensitivity) at FNOMIN = 3.5 kN, via the Drift Lab
+    Peak grip: mu(Fz) = DY0 + DY1*Fz/2000 N (AC, linear load sensitivity) at FNOMIN = 3.5 kN, via the Drift Lab
     spec's mu (= AC at 3.5 kN). Peak slip angle / ratio from the spec (0.75 x FRICTION_LIMIT_ANGLE, calibrated
     against AC). Falloff to the sliding level "tail" (AC FALLOFF_LEVEL if the compound has one, else the spec's
     0.8): dry-asphalt sliding/peak friction is 0.7-0.9, and full sliding is isotropic, so Fx(kappa=1) and
@@ -250,10 +250,12 @@ def tir(path, t, spec_t, radius, width, ac_t):
     fnom = 3500.0
     mu_y = spec_t["mu_lat"]
     mu_x = spec_t["mu_long"]
-    ac_mu_y = num(ac_t, "DY0", 1.2) + num(ac_t, "DY1", 0.0) * 3.5
-    ac_mu_x = num(ac_t, "DX0", 1.2) + num(ac_t, "DX1", 0.0) * 3.5
-    pdy2 = num(ac_t, "DY1", 0.0) * 3.5 * mu_y / ac_mu_y
-    pdx2 = num(ac_t, "DX1", 0.0) * 3.5 * mu_x / ac_mu_x
+    # AC: mu = D0 + D1 * Fz / 2000 N, so at FNOMIN 3.5 kN the D1 term is D1 * 1.75 and
+    # d(mu)/d(dfz) (Pac02 PDY2, dfz = Fz/FNOMIN - 1) is D1 * 1.75 as well.
+    ac_mu_y = num(ac_t, "DY0", 1.2) + num(ac_t, "DY1", 0.0) * 1.75
+    ac_mu_x = num(ac_t, "DX0", 1.2) + num(ac_t, "DX1", 0.0) * 1.75
+    pdy2 = num(ac_t, "DY1", 0.0) * 1.75 * mu_y / ac_mu_y
+    pdx2 = num(ac_t, "DX1", 0.0) * 1.75 * mu_x / ac_mu_x
     tail = num(ac_t, "FALLOFF_LEVEL", spec_t.get("tail", 0.8))
     tail = max(0.6, min(0.95, tail))
     c = 2.0 - (2.0 / math.pi) * math.asin(tail)          # sin(C*pi/2) = tail at large slip
@@ -294,6 +296,21 @@ def tir(path, t, spec_t, radius, width, ac_t):
         "PTX1": sig_k / radius, "PTX2": 0.0, "PTX3": 0.0,
         "LMUX": 1.0, "LMUY": 1.0, "LKX": 1.0, "LKY": 1.0,
     }
+    # Rubber friction vs sliding speed and tread temperature (DriftLab Chrono patch, like ACC's tyre:
+    # Grosch 1963 master curve, WLF shift ~0.09 decades/C). Peak at ~1 m/s sliding, two decades wide, 60 %
+    # left far from it: at 15 m/s that is Fy(30 deg)/peak ~0.85, Fy(60)/peak ~0.77 (dry asphalt 0.7-0.9) and a
+    # few % less peak grip at 30 m/s than at 8 m/s. Chrono reads them from [SCALING_COEFFICIENTS] (after LMUY).
+    # TSHIFT 0.02 decades/C is tyre-level (the compound's own WLF slope ~0.09 made grip far too
+    # temperature-sensitive): about -10 % grip 50 C cold, -20 % 100 C hot.
+    # Tyre temperature (as ACC's thermal objects, from physical properties): tread layer 3 mm of rubber,
+    # 6 kg carcass, half of the friction heat into the tyre, rolling hysteresis into the core, forced
+    # convection h = 10 + 7 v^0.8 W/m2K, 12 W/K tread-core, 6 W/K tread-road.
+    friction = (("DL_FRIC_FLOOR", 0.6), ("DL_FRIC_VPEAK", 1.0), ("DL_FRIC_WIDTH", 2.0),
+                ("DL_FRIC_TSHIFT", 0.02), ("DL_FRIC_T0", 80.0),
+                ("DL_THERM_ON", 1), ("DL_THERM_DEPTH", 0.003), ("DL_THERM_CORE_MASS", 6.0),
+                ("DL_THERM_CP", 1800.0), ("DL_THERM_PARTITION", 0.5), ("DL_THERM_ROLL", 0.012),
+                ("DL_THERM_H0", 10.0), ("DL_THERM_HV", 7.0), ("DL_THERM_G_TC", 12.0), ("DL_THERM_G_TR", 6.0),
+                ("DL_THERM_T_AIR", 25.0), ("DL_THERM_T_ROAD", 30.0), ("DL_THERM_T_INIT", 70.0))
     out = []
     with open(TEMPLATE_TIR, encoding="utf-8") as f:
         for line in f:
@@ -301,6 +318,8 @@ def tir(path, t, spec_t, radius, width, ac_t):
             if "=" in line and key in vals and not line.startswith(("$", "!")):
                 line = "%-25s= %.6g\n" % (key, vals[key])
             out.append(line)
+            if key == "LMUY" and "=" in line:
+                out.extend("%-25s= %.6g\n" % kv for kv in friction)
     with open(path, "w", encoding="utf-8") as f:
         f.writelines(out)
     return {"PKY1": pky1, "PCY1": cy, "PKX1": vals["PKX1"], "PEX1": ex, "PVY3": pvy3, "PHY3": phy3, "PDY3": d1}

@@ -10,6 +10,7 @@
 // Frame: right-handed, +X right, +Y up, -Z forward (body local).
 #pragma once
 
+#include <array>
 #include <vector>
 
 #include "drift/CarSpec.h"
@@ -76,6 +77,10 @@ struct WheelState {
 	double radius = 0.31, inertia = 1.4;
 	double spring = 30000, bump = 2500, rebound = 4000, travel = 0.2;
 	TireModel tire;
+	TireState ts;             // tyre temperatures, pressure, wear, relaxed slip
+	double camber = 0.0;      // + = top out (suspension geometry)
+	double c_design = 0.0;    // compression at the geometry's design pose
+	Vec3 kin_centre, kp_point, kp_axis{0, 1, 0};   // from the kinematics table (body axes, vs design centre)
 	double omega = 0.0, spin = 0.0;
 	double compression = 0.0, prev_compression = 0.0;
 	bool contact = false;
@@ -98,6 +103,12 @@ public:
 	explicit Vehicle(const CarSpec& spec);
 
 	Inputs in;
+	double air_t = 20.0, road_t = 25.0;   // deg C, for the tyre thermal model
+	double ffb_torque_ref = 95.0, ffb_torque_exp = 1.0;
+	double ffb_rim_damp = 0.0;
+	bool ffb_steer_shape = true;   // empirical steering-angle shaping of the wheel force (see Vehicle.cpp)   // N m per rad/s of rim motion: damps hands-off swing (measured 0.8 Hz full-scale oscillation)   // column torque for full force (kinematic steering)
+	// All tyres back to temp (cold pressure as set); called once at construction with air_t + 5.
+	void ResetTires(double temp);
 
 	// Places the body origin (axle height, midway between the axles) at
 	// `origin` with orientation `rot`, at rest.
@@ -140,15 +151,29 @@ public:
 
 	// Force feedback (-1..1, + pushes the steering wheel right), damper 0..1.
 	double FfbForce() const { return ffb_force_; }
+	double SteerTorque() const { return steer_torque_; }   // N m at the column (kinematic steering)
 	double FfbDamper() const { return ffb_damper_; }
 	double FfbSpring() const { return ffb_spring_; }   // 0..1 centring spring (strong when parked)
-	// Vibration on top of FfbForce (kerb rumble, tyre slip buzz): amplitude 0..1 and frequency, for the
-	// wheel driver to synthesise at its own (kHz) rate - at frame rate it would alias.
+	// Vibrations on top of FfbForce, for the wheel driver to synthesise at its own (kHz) rate - at
+	// frame rate they would alias. AC builds the same three (Car::pollControls): kerb rumble, road buzz,
+	// tyre slip. Summed by the driver.
+	enum class FfbWave { Sine = 0, Saw = 1, Square = 2 };
+	struct FfbVib {
+		double amp = 0.0, hz = 0.0;   // amp 0..1 of full force
+		FfbWave wave = FfbWave::Sine;
+	};
+	enum FfbVibSlot { kVibKerb = 0, kVibRoad = 1, kVibSlip = 2, kVibCount = 3 };
+	const FfbVib& FfbVibration(int slot) const { return ffb_vib_[static_cast<size_t>(slot)]; }
+	// Strongest vibration (older single-channel wheel drivers).
 	double FfbVibAmp() const { return ffb_vib_amp_; }
 	double FfbVibHz() const { return ffb_vib_hz_; }
-	// Effect gains (like AC's road / kerb / slip FFB settings), 0..1+. External physics path.
+	// Low-speed fade-in of the whole force, 0..1 (ACC: 1 -> 6 km/h); the wheel driver scales its
+	// minimum-force lift by it too so a parked wheel doesn't buzz.
+	double FfbFade() const { return ffb_fade_; }
+	// Effect gains (like AC's road / kerb / slip FFB settings), 0..1+. gyro: AC-style steering-speed
+	// resistance growing with front wheel spin (off by default, as in the owner's AC: ENABLE_GYRO=0).
 	struct FfbEffects {
-		double road = 0.5, kerb = 0.3, slip = 0.15;
+		double road = 0.5, kerb = 0.3, slip = 0.15, gyro = 0.0;
 	} ffb_fx;
 
 	// --- External physics (e.g. Project Chrono through DriftChrono) ---------
@@ -204,13 +229,15 @@ private:
 	void Integrate(double dt, const Vec3& force, const Vec3& torque);
 	void ResolveContacts(World& world);
 	void ComputeFfb(double dt);
+	// Shared by both FFB paths: low-speed fade, gyro, vibrations. Returns the gyro force (-1..1 units).
+	double FfbCommon(double dt, double torque_ref);
 	double Ratio() const;
 	double GearRatio(int gear) const;
 	void UpdateSelector(double dt);
 	double DrivenOmega() const;
 	void AxleDiff(WheelState& l, WheelState& r, double t_in, double dt) const;
 	void CenterCoupling(double t_out, double dt);
-	Vec2 TireForce(WheelState& wh, double omega) const;
+	Vec2 TireForce(WheelState& wh, double omega, double dt) const;
 	void SolveWheel(WheelState& wh, double brake_t, double dt);
 	Vec3 InvInertiaWorld(const Vec3& v) const;
 
@@ -234,6 +261,14 @@ private:
 	double engage_time_ = 0.0;
 	bool grinding_ = false;
 	double limiter_timer_ = 0.0;
+	KinTable kin_f_, kin_r_;
+	double steer_torque_ = 0.0;  // column torque from the kingpins (N m, + = rim right)
+	double shaft_twist_ = 0.0, box_omega_ = 0.0, box_ratio_ = 0.0;   // driveline flex state
+	double shaft_torque_ = 0.0;
+ public:
+	double ShaftTorque() const { return shaft_torque_; }   // N m at the driven wheels (driveline flex)
+ private:
+	double steer_ratio_ = 0.0;   // road-wheel angle per rim angle (kinematic steering)
 	bool external_ = false;   // driven by external physics (ControlStep): it runs the limiter itself
 	double auto_shift_cooldown_ = 0.0;
 	double steer_angle_ = 0.0;
@@ -244,7 +279,11 @@ private:
 	double accumulator_ = 0.0;
 
 	double ffb_force_ = 0.0, ffb_damper_ = 0.0, ffb_spring_ = 0.0;
-	double ffb_vib_amp_ = 0.0, ffb_vib_hz_ = 0.0;
+	double ffb_vib_amp_ = 0.0, ffb_vib_hz_ = 0.0, ffb_fade_ = 0.0;
+	std::array<FfbVib, kVibCount> ffb_vib_{};
+	Vec3 ffb_prev_vel_;
+	double ffb_prev_steer_ = 0.0, ffb_steer_rate_ = 0.0, ffb_vert_g_ = 0.0;
+	bool ffb_have_prev_ = false;
 	double ffb_fz_lp_[2] = {0.0, 0.0};
 	double ffb_jolt_ = 0.0, ffb_jolt_t_ = 0.0, ffb_time_ = 0.0;
 	unsigned rng_ = 12345u;

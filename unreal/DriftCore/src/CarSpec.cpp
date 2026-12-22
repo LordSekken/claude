@@ -24,6 +24,72 @@ static void ReadTire(const JsonValue& t, TireParams& p) {
 	p.tail = t.Num("tail", p.tail);
 	p.load_sens = t.Num("load_sens", p.load_sens);
 	p.fz_ref = t.Num("fz_ref", p.fz_ref);
+	p.relax_len = t.Num("relax_len", p.relax_len);
+	p.camber_thrust = t.Num("camber_thrust", p.camber_thrust);
+	p.camber_opt = Deg2Rad(t.Num("camber_opt_deg", Rad2Deg(p.camber_opt)));
+	p.camber_grip_k = t.Num("camber_grip_k", p.camber_grip_k);
+	p.camber_mu = t.Num("camber_mu", p.camber_mu);
+	p.pneumatic_trail = t.Num("pneumatic_trail", p.pneumatic_trail);
+	p.fric_v_peak = t.Num("fric_v_peak", p.fric_v_peak);
+	p.fric_width = t.Num("fric_width", p.fric_width);
+	p.fric_shift = t.Num("fric_shift", p.fric_shift);
+	p.fric_t_ref = t.Num("fric_t_ref", p.fric_t_ref);
+	p.grip_t_opt = t.Num("grip_t_opt", p.grip_t_opt);
+	p.grip_t_width = t.Num("grip_t_width", p.grip_t_width);
+	p.grip_t_loss = t.Num("grip_t_loss", p.grip_t_loss);
+	p.cold_pressure = t.Num("cold_pressure", p.cold_pressure);
+	p.pressure_opt = t.Num("pressure_opt", p.pressure_opt);
+	p.tread_heat_cap = t.Num("tread_heat_cap", p.tread_heat_cap);
+	p.carcass_heat_cap = t.Num("carcass_heat_cap", p.carcass_heat_cap);
+	p.tread_share = t.Num("tread_share", p.tread_share);
+}
+
+static Vec3 ReadVec(const JsonValue& o, const char* key) {
+	const JsonValue& a = o[key];
+	if (!a.IsArray() || a.arr.size() < 3) return {};
+	return {a.arr[0].num, a.arr[1].num, a.arr[2].num};
+}
+
+// "geom_f": {"type": "dwb"|"strut", "car_lower_front": [x, y, z], ...} - left wheel, metres, relative to the
+// wheel centre at the design pose, body axes (+X towards the car centre, +Y up, -Z forward).
+static void ReadGeom(const JsonValue& o, SuspGeom& g) {
+	if (!o.IsObject()) return;
+	g.strut = o.Str("type", "dwb") == "strut";
+	g.car_lower_front = ReadVec(o, "car_lower_front");
+	g.car_lower_rear = ReadVec(o, "car_lower_rear");
+	g.car_upper_front = ReadVec(o, "car_upper_front");
+	g.car_upper_rear = ReadVec(o, "car_upper_rear");
+	g.hub_lower = ReadVec(o, "hub_lower");
+	g.hub_upper = ReadVec(o, "hub_upper");
+	g.car_strut = ReadVec(o, "car_strut");
+	g.car_steer = ReadVec(o, "car_steer");
+	g.hub_steer = ReadVec(o, "hub_steer");
+	g.toe_out = o.Num("toe_out", 0.0);
+	g.static_camber = Deg2Rad(o.Num("static_camber_deg", 0.0));
+	g.valid = true;
+}
+
+static void ReadSusp(const JsonValue& o, CarSpec::Susp& s) {
+	if (!o.IsObject()) return;
+	s.prog = o.Num("prog", s.prog);
+	s.bumpstop_up = o.Num("bumpstop_up", s.bumpstop_up);
+	s.bumpstop_dn = o.Num("bumpstop_dn", s.bumpstop_dn);
+	s.packer_range = o.Num("packer_range", s.packer_range);
+	s.stop_rate = o.Num("stop_rate", s.stop_rate);
+	s.stop_damp = o.Num("stop_damp", s.stop_damp);
+	s.bump_fast = o.Num("bump_fast", s.bump_fast);
+	s.rebound_fast = o.Num("rebound_fast", s.rebound_fast);
+	s.bump_thr = o.Num("bump_thr", s.bump_thr);
+	s.rebound_thr = o.Num("rebound_thr", s.rebound_thr);
+}
+
+static void ReadCurve(const JsonValue& a, std::vector<double>& x, std::vector<double>& y) {
+	if (!a.IsArray()) return;
+	for (const JsonValue& p : a.arr) {
+		if (!p.IsArray() || p.arr.size() < 2) continue;
+		x.push_back(p.arr[0].num);
+		y.push_back(p.arr[1].num);
+	}
 }
 
 static std::vector<double> ReadNums(const JsonValue& a) {
@@ -64,6 +130,28 @@ void CarSpec::FromJsonValue(const JsonValue& root, CarSpec& c) {
 	c.travel = v.Num("travel", c.travel);
 	ReadTire(v["tire_f"], c.tire_f);
 	ReadTire(v["tire_r"], c.tire_r);
+	ReadGeom(v["geom_f"], c.geom_f);
+	ReadSusp(v["susp_f"], c.susp_f);
+	ReadSusp(v["susp_r"], c.susp_r);
+	ReadGeom(v["geom_r"], c.geom_r);
+	c.rim_lock_deg = v.Num("rim_lock_deg", c.rim_lock_deg);
+	c.ffb_torque_ref = v.Num("ffb_torque_ref", c.ffb_torque_ref);
+	c.ffb_torque_exp = v.Num("ffb_torque_exp", c.ffb_torque_exp);
+	c.driveline_k = v.Num("driveline_k", c.driveline_k);
+	if (v["wings"].IsArray()) {
+		for (const JsonValue& o : v["wings"].arr) {
+			CarSpec::Wing wg;
+			wg.pos = ReadVec(o, "pos");
+			wg.area = o.Num("area", wg.area);
+			wg.angle = o.Num("angle", wg.angle);
+			wg.cl_gain = o.Num("cl_gain", wg.cl_gain);
+			wg.cd_gain = o.Num("cd_gain", wg.cd_gain);
+			ReadCurve(o["cl"], wg.cl_aoa, wg.cl);
+			ReadCurve(o["cd"], wg.cd_aoa, wg.cd);
+			c.wings.push_back(wg);
+		}
+	}
+	c.driveline_c = v.Num("driveline_c", c.driveline_c);
 	c.steer_lock = v.Num("steer_lock", c.steer_lock);
 	c.ackermann = v.Num("ackermann", c.ackermann);
 	c.brake_torque = v.Num("brake_torque", c.brake_torque);

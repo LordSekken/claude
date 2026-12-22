@@ -27,6 +27,7 @@
 #include "chrono_vehicle/ChVehicleDataPath.h"
 #include "chrono_vehicle/utils/ChUtilsJSON.h"
 #include "chrono_vehicle/wheeled_vehicle/suspension/ChDoubleWishbone.h"
+#include "chrono_vehicle/wheeled_vehicle/tire/ChPac02Tire.h"
 #include "chrono_vehicle/wheeled_vehicle/vehicle/WheeledVehicle.h"
 
 using namespace chrono;
@@ -555,6 +556,10 @@ DC_API void dc_reset(dc_car* car, const double origin[3], const double rot[9]) {
     car->accumulator = 0;
     car->contacts.clear();
     car->have_last_in = false;
+    // A reset is fresh tyres: tread and core back to their start temperature (DriftLab Pac02 heat model).
+    for (int i = 0; i < 4; ++i) {
+        if (auto t = std::dynamic_pointer_cast<ChPac02Tire>(WheelAt(car, i)->GetTire())) t->ResetTemperature();
+    }
 }
 
 DC_API int dc_step(dc_car* car, double dt, const dc_controls* ctl, const dc_contact* contacts, int count) {

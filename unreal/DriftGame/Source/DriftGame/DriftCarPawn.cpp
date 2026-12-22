@@ -142,12 +142,18 @@ void ADriftCarPawn::BeginPlay()
 void ADriftCarPawn::StartLocal()
 {
 	bLocalStarted = true;
-	// [DriftPhysics] Backend=Chrono (default) or DriftCore; F6 switches while driving.
-	FString Backend = TEXT("Chrono");
-	GConfig->GetString(TEXT("DriftPhysics"), TEXT("Backend"), Backend, GGameIni);
-	if (!Backend.Equals(TEXT("DriftCore"), ESearchCase::IgnoreCase) && CVarUseDriftCore.GetValueOnGameThread() == 0)
+	// One physics mode: DriftCore (tyre thermal model, suspension geometry, kingpin FFB). Track temperatures
+	// and the wheel-force strength come from Game.ini.
 	{
-		StartChrono();
+		float AirT = 20.f, RoadT = 25.f;
+		GConfig->GetFloat(TEXT("DriftPhysics"), TEXT("AirT"), AirT, GGameIni);
+		GConfig->GetFloat(TEXT("DriftPhysics"), TEXT("RoadT"), RoadT, GGameIni);
+		Vehicle->air_t = AirT;
+		Vehicle->road_t = RoadT;
+		Vehicle->ResetTires(AirT + 5.0);
+		float Pct = 100.f;
+		GConfig->GetFloat(TEXT("DriftWheel"), TEXT("FfbStrengthPct"), Pct, GGameIni);
+		Vehicle->ffb_torque_ref = Vehicle->Spec().ffb_torque_ref * 100.0 / FMath::Clamp(Pct, 30.f, 250.f);
 	}
 	ResetCar(GetActorLocation(), GetActorRotation().Yaw);
 	LastOnRoad = SpawnLocation = GetActorLocation();
@@ -426,6 +432,7 @@ void ADriftCarPawn::CreateInput()
 	FfbDownAction = MakeAction(TEXT("IA_FfbDown"), EInputActionValueType::Boolean);
 	GraphicsAction = MakeAction(TEXT("IA_Graphics"), EInputActionValueType::Boolean);
 	PhysicsAction = MakeAction(TEXT("IA_Physics"), EInputActionValueType::Boolean);
+	FfbPresetAction = MakeAction(TEXT("IA_FfbPreset"), EInputActionValueType::Boolean);
 
 	Mapping = NewObject<UInputMappingContext>(this, TEXT("IMC_Drift"));
 	// Gamepad (Forza-style layout).
@@ -459,7 +466,7 @@ void ADriftCarPawn::CreateInput()
 	Mapping->MapKey(FfbUpAction, EKeys::RightBracket);
 	Mapping->MapKey(FfbDownAction, EKeys::LeftBracket);
 	Mapping->MapKey(GraphicsAction, EKeys::F5);
-	Mapping->MapKey(PhysicsAction, EKeys::F6);
+	Mapping->MapKey(FfbPresetAction, EKeys::F7);
 }
 
 void ADriftCarPawn::SetupPlayerInputComponent(UInputComponent* PlayerInputComponent)
@@ -485,7 +492,7 @@ void ADriftCarPawn::SetupPlayerInputComponent(UInputComponent* PlayerInputCompon
 		Eic->BindAction(FfbUpAction, ETriggerEvent::Started, this, &ADriftCarPawn::OnFfbStronger);
 		Eic->BindAction(FfbDownAction, ETriggerEvent::Started, this, &ADriftCarPawn::OnFfbWeaker);
 		Eic->BindAction(GraphicsAction, ETriggerEvent::Started, this, &ADriftCarPawn::OnCycleGraphics);
-		Eic->BindAction(PhysicsAction, ETriggerEvent::Started, this, &ADriftCarPawn::OnTogglePhysics);
+		Eic->BindAction(FfbPresetAction, ETriggerEvent::Started, this, &ADriftCarPawn::OnCycleFfbPreset);
 	}
 	else
 	{
@@ -642,9 +649,11 @@ void ADriftCarPawn::Tick(float DeltaSeconds)
 	{
 		NextPhysicsLog = FPlatformTime::Seconds() + 1.0;
 		const drift::Vec3 O = Vehicle->Origin();
-		UE_LOG(LogDrift, Log, TEXT("[phys %s %.2f ms dt %.3f] origin (%.2f %.2f %.2f) %.1f km/h gear %d rpm %.0f drift %.1f wheels on road %d ffb %+.2f fz %.0f %.0f %.0f %.0f"),
+		const drift::TireState& Rl = Vehicle->Wheel(2).ts;
+		UE_LOG(LogDrift, Log, TEXT("[phys %s %.2f ms dt %.3f] origin (%.2f %.2f %.2f) %.1f km/h gear %d rpm %.0f drift %.1f wheels on road %d ffb %+.2f (%.1f N m) fz %.0f %.0f %.0f %.0f | RL tread %.0f C carcass %.0f C %.1f psi camber FL %.1f"),
 			*GetPhysicsName(), GetPhysicsMs(), DeltaSeconds, O.x, O.y, O.z, Vehicle->Speed() * 3.6, Vehicle->Gear(), Vehicle->Rpm(), Vehicle->DriftAngleDeg(),
-			Vehicle->OnRoadWheels(), Vehicle->FfbForce(), Vehicle->Wheel(0).fz, Vehicle->Wheel(1).fz, Vehicle->Wheel(2).fz, Vehicle->Wheel(3).fz);
+			Vehicle->OnRoadWheels(), Vehicle->FfbForce(), Vehicle->SteerTorque(), Vehicle->Wheel(0).fz, Vehicle->Wheel(1).fz, Vehicle->Wheel(2).fz, Vehicle->Wheel(3).fz,
+			Rl.surface_t, Rl.carcass, Rl.pressure, Vehicle->Wheel(0).camber * 57.2958);
 	}
 	if (Chrono)
 	{
@@ -675,11 +684,18 @@ void ADriftCarPawn::Tick(float DeltaSeconds)
 	SendNetState();
 	if (Wheel)
 	{
-		Vehicle->ffb_fx.road = Wheel->Map.FfbRoad;
-		Vehicle->ffb_fx.kerb = Wheel->Map.FfbKerb;
-		Vehicle->ffb_fx.slip = Wheel->Map.FfbSlip;
+		Vehicle->ffb_fx.road = Wheel->Map.FfbRoad * FfbFxScale;
+		Vehicle->ffb_fx.kerb = Wheel->Map.FfbKerb * FfbFxScale;
+		Vehicle->ffb_fx.slip = Wheel->Map.FfbSlip * FfbFxScale;
+		Vehicle->ffb_fx.gyro = Wheel->Map.FfbGyro;
+		FDriftVib Vibs[drift::Vehicle::kVibCount];
+		for (int32 I = 0; I < drift::Vehicle::kVibCount; ++I)
+		{
+			const drift::Vehicle::FfbVib& V = Vehicle->FfbVibration(I);
+			Vibs[I] = {static_cast<float>(V.amp), static_cast<float>(V.hz), static_cast<int32>(V.wave)};
+		}
 		Wheel->SendForce(static_cast<float>(Vehicle->FfbForce()), static_cast<float>(Vehicle->FfbDamper()), static_cast<float>(Vehicle->FfbSpring()),
-			static_cast<float>(Vehicle->FfbVibAmp()), static_cast<float>(Vehicle->FfbVibHz()));
+			Vibs, drift::Vehicle::kVibCount, static_cast<float>(Vehicle->FfbFade()));
 	}
 }
 
@@ -791,7 +807,19 @@ void ADriftCarPawn::OnCycleGraphics()
 
 void ADriftCarPawn::AdjustFfbStrength(int32 Dir)
 {
-	if (!Chrono || Chrono->SteerTorqueRef <= 0.0)
+	if (!Chrono)
+	{
+		// DriftCore kingpin FFB: strength = car reference / current reference, 10 % steps, saved per user.
+		const double Base = Vehicle->Spec().ffb_torque_ref * 100.0;
+		const double Pct = FMath::Clamp(FMath::RoundToDouble(Base / Vehicle->ffb_torque_ref / 10.0) * 10.0 + Dir * 10.0, 30.0, 250.0);
+		Vehicle->ffb_torque_ref = Base / Pct;
+		GConfig->SetFloat(TEXT("DriftWheel"), TEXT("FfbStrengthPct"), static_cast<float>(Pct), GGameIni);
+		GConfig->Flush(false, GGameIni);
+		FfbMessage = FString::Printf(TEXT("Wheel force %d%%  ( [ / ] )"), FMath::RoundToInt(Pct));
+		FfbShownUntil = FPlatformTime::Seconds() + 2.5;
+		return;
+	}
+	if (Chrono->SteerTorqueRef <= 0.0)
 	{
 		return;
 	}
@@ -799,10 +827,62 @@ void ADriftCarPawn::AdjustFfbStrength(int32 Dir)
 	const double Base = Chrono->DefaultSteerTorqueRef * 100.0;
 	const double Pct = FMath::Clamp(FMath::RoundToDouble(Base / Chrono->SteerTorqueRef / 10.0) * 10.0 + Dir * 10.0, 30.0, 250.0);
 	Chrono->SteerTorqueRef = Base / Pct;
-	GConfig->SetDouble(TEXT("DriftChrono"), TEXT("FfbSteerTorque"), Chrono->SteerTorqueRef, GGameIni);
-	GConfig->Flush(false, GGameIni);
+	if (FfbPreset == 0)   // the other presets are experiments: don't save their torque as the default
+	{
+		GConfig->SetDouble(TEXT("DriftChrono"), TEXT("FfbSteerTorque"), Chrono->SteerTorqueRef, GGameIni);
+		GConfig->Flush(false, GGameIni);
+	}
 	FfbMessage = FString::Printf(TEXT("Wheel force %d%%  ( [ / ] )"), FMath::RoundToInt(Pct));
 	FfbShownUntil = FPlatformTime::Seconds() + 2.5;
+}
+
+namespace
+{
+struct FFfbPresetDef
+{
+	const TCHAR* Name;
+	double TorqueRef;   // N m for full force at 100 % strength; <= 0 = Game.ini FfbSteerTorque
+	double Exp;         // force = (torque / ref)^exp; <= 0 = Game.ini FfbCurve
+	double Fx;          // effect gains scale
+};
+// AC-style linear: AC's final_ff rises ~linearly with lateral g; same force as "current" at ~0.45 g (32 N m),
+// so lighter at the limit and heavier near centre. Raw physical: the kingpin torque straight to the rim
+// (linear, ref 45 N m between the 50 and 32 tried on 2026-10-22), no added effects.
+const FFfbPresetDef GFfbPresets[] = {
+	{TEXT("Current (Game.ini)"), 0.0, 0.0, 1.0},
+	{TEXT("AC-style linear"), 120.0, 1.0, 1.0},
+	{TEXT("Raw physical torque"), 45.0, 1.0, 0.0},
+	{TEXT("Current, effects off"), 0.0, 0.0, 0.0},
+};
+constexpr int32 GNumFfbPresets = static_cast<int32>(UE_ARRAY_COUNT(GFfbPresets));
+}
+
+const TCHAR* ADriftCarPawn::GetFfbPresetName() const
+{
+	return GFfbPresets[FMath::Clamp(FfbPreset, 0, GNumFfbPresets - 1)].Name;
+}
+
+void ADriftCarPawn::OnCycleFfbPreset()
+{
+	if (Chrono && FfbPreset == 0)
+	{
+		IniSteerTorqueRef = Chrono->DefaultSteerTorqueRef;
+		IniSteerTorqueExp = Chrono->SteerTorqueExp;
+	}
+	FfbPreset = (FfbPreset + 1) % GNumFfbPresets;
+	const FFfbPresetDef& P = GFfbPresets[FfbPreset];
+	FfbFxScale = P.Fx;
+	if (Chrono && Chrono->DefaultSteerTorqueRef > 0.0 && IniSteerTorqueRef > 0.0)
+	{
+		const double Strength = Chrono->SteerTorqueRef / Chrono->DefaultSteerTorqueRef;   // keeps ] / [
+		Chrono->DefaultSteerTorqueRef = P.TorqueRef > 0.0 ? P.TorqueRef : IniSteerTorqueRef;
+		Chrono->SteerTorqueRef = Chrono->DefaultSteerTorqueRef * Strength;
+		Chrono->SteerTorqueExp = P.Exp > 0.0 ? P.Exp : IniSteerTorqueExp;
+	}
+	FfbMessage = FString::Printf(TEXT("FFB preset %d/%d: %s  (F7)"), FfbPreset + 1, GNumFfbPresets, P.Name);
+	FfbShownUntil = FPlatformTime::Seconds() + 3.0;
+	UE_LOG(LogDrift, Log, TEXT("%s (ref %.0f N m, exp %.2f, effects x%.1f)"), *FfbMessage, Chrono ? Chrono->SteerTorqueRef : 0.0,
+		Chrono ? Chrono->SteerTorqueExp : 0.0, FfbFxScale);
 }
 
 void ADriftCarPawn::OnFfbTest()

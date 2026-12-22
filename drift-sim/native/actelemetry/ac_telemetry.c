@@ -130,12 +130,12 @@ static FILE *open_csv(const AcStatic *st, int extended, char *path_out) {
 	fprintf(f, "t,speed_kmh,gear,rpm,gas,brake,clutch,steer,final_ff,heading,pitch,roll,"
 		"vel_x,vel_y,vel_z,yaw_rate,pitch_rate,roll_rate,acc_x,acc_y,acc_z,pos_x,pos_y,pos_z");
 	const char *w[4] = {"fl", "fr", "rl", "rr"};
-	const char *per[] = {"slip", "load", "omega", "susp"};
-	for (int k = 0; k < 4; k++)
+	const char *per[] = {"slip", "load", "omega", "susp", "pressure", "core_t", "camber"};
+	for (int k = 0; k < 7; k++)
 		for (int i = 0; i < 4; i++) fprintf(f, ",%s_%s", per[k], w[i]);
 	if (extended) {
-		const char *ext[] = {"slip_angle", "slip_ratio", "fy", "mz"};
-		for (int k = 0; k < 4; k++)
+		const char *ext[] = {"slip_angle", "slip_ratio", "fy", "mz", "fx"};
+		for (int k = 0; k < 5; k++)
 			for (int i = 0; i < 4; i++) fprintf(f, ",%s_%s", ext[k], w[i]);
 	}
 	fputc('\n', f);
@@ -201,12 +201,13 @@ int main(void) {
 			p->heading, p->pitch, p->roll, p->localVelocity[0], p->localVelocity[1], p->localVelocity[2],
 			p->localAngularVel[1], p->localAngularVel[0], p->localAngularVel[2], p->accG[0], p->accG[1], p->accG[2],
 			g->carCoordinates[0], g->carCoordinates[1], g->carCoordinates[2]);
-		const float *per[4] = {p->wheelSlip, p->wheelLoad, p->wheelAngularSpeed, p->suspensionTravel};
-		for (int k = 0; k < 4; k++)
+		const float *per[7] = {p->wheelSlip, p->wheelLoad, p->wheelAngularSpeed, p->suspensionTravel,
+			p->wheelsPressure, p->tyreCoreTemperature, p->camberRAD};
+		for (int k = 0; k < 7; k++)
 			for (int i = 0; i < 4; i++) fprintf(csv, ",%.4f", per[k][i]);
 		if (extended) {
-			const float *ext[4] = {p->slipAngle, p->slipRatio, p->fy, p->mz};
-			for (int k = 0; k < 4; k++)
+			const float *ext[5] = {p->slipAngle, p->slipRatio, p->fy, p->mz, p->fx};
+			for (int k = 0; k < 5; k++)
 				for (int i = 0; i < 4; i++) fprintf(csv, ",%.4f", ext[k][i]);
 		}
 		fputc('\n', csv);

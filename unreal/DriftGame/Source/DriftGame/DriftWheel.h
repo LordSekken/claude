@@ -25,10 +25,20 @@ struct FDriftWheelMapping
 	float FfbGain = 1.f;
 	// Effects on top of the steering torque (like AC's road / kerb / slip settings, 0..1+).
 	float FfbRoad = 0.5f, FfbKerb = 0.3f, FfbSlip = 0.15f;
+	// AC-style "gyro": steering-speed resistance growing with front wheel spin (0 = off, as in the
+	// owner's AC: ENABLE_GYRO=0).
+	float FfbGyro = 0.f;
 	bool bFfbInvert = false;       // if the test pulls right first
 	bool bTrace = false;           // helper logs forces + wheel angle to %TEMP%\DriftLab_ffb.log
 
 	void Load();   // [DriftWheel] in Game.ini overrides the G920 defaults
+};
+
+/** One vibration for the helper to synthesise at 1 kHz (wave 0 sine, 1 sawtooth, 2 square). */
+struct FDriftVib
+{
+	float Amp = 0.f, Hz = 0.f;
+	int32 Wave = 0;
 };
 
 class FDriftWheel
@@ -39,7 +49,8 @@ public:
 	void Start();
 	void Stop();
 	void Poll();
-	void SendForce(float Force, float Damper, float Spring, float VibAmp = 0.f, float VibHz = 0.f);
+	// MinScale: 0..1 fade of the minimum-force lift (the car's low-speed fade, so a parked wheel doesn't buzz).
+	void SendForce(float Force, float Damper, float Spring, const FDriftVib* Vibs = nullptr, int32 NumVibs = 0, float MinScale = 1.f);
 	void RunTest();
 
 	bool HasControls() const { return FPlatformTime::Seconds() - LastInput < 0.5; }

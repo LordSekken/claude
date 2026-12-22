@@ -149,6 +149,15 @@ private:
 	void AdjustFfbStrength(int32 Dir);
 	FString FfbMessage;
 	double FfbShownUntil = 0.0;
+	// Live FFB presets (F7) to compare feels while driving: 0 current (Game.ini), 1 AC-style linear,
+	// 2 raw physical torque, 3 current with every effect off. Keeps the ] / [ strength.
+	void OnCycleFfbPreset();
+	int32 FfbPreset = 0;
+	double FfbFxScale = 1.0;      // road / kerb / slip effect gains x this
+	double IniSteerTorqueRef = 0.0, IniSteerTorqueExp = 1.4;   // Game.ini values (preset 0)
+public:
+	const TCHAR* GetFfbPresetName() const;
+private:
 	void OnCycleGraphics();
 	void OnTogglePhysics();
 	bool StartChrono();                 // false = stays on DriftCore (logged)
@@ -224,4 +233,6 @@ private:
 	TObjectPtr<UInputAction> GraphicsAction;
 	UPROPERTY()
 	TObjectPtr<UInputAction> PhysicsAction;
+	UPROPERTY()
+	TObjectPtr<UInputAction> FfbPresetAction;
 };

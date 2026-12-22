@@ -4,6 +4,17 @@
 
 namespace drift {
 
+namespace {
+// Piecewise-linear lookup, clamped at the ends.
+double Interp(const std::vector<double>& x, const std::vector<double>& y, double v) {
+	if (x.empty()) return 0.0;
+	if (v <= x.front()) return y.front();
+	for (size_t i = 1; i < x.size(); ++i)
+		if (v <= x[i]) return y[i - 1] + (y[i] - y[i - 1]) * (v - x[i - 1]) / (x[i] - x[i - 1]);
+	return y.back();
+}
+}  // namespace
+
 SurfaceInfo GetSurfaceInfo(Surface s) {
 	switch (s) {
 		case Surface::Asphalt: return {1.0, 0.0, true};
@@ -39,14 +50,45 @@ Vehicle::Vehicle(const CarSpec& spec) : spec_(spec) {
 		const double z = wh.front ? -L * 0.5 : L * 0.5;
 		wh.radius = wh.front ? spec_.radius_f : spec_.radius_r;
 		wh.travel = spec_.travel > 0.08 ? spec_.travel : 0.08;
+		{
+			const CarSpec::Susp& su = wh.front ? spec_.susp_f : spec_.susp_r;
+			if (su.bumpstop_up > 0.0) wh.travel = su.bumpstop_up + su.bumpstop_dn;   // droop limit .. bump stop
+		}
 		wh.mount = {(wh.left ? -0.5 : 0.5) * track, wh.travel * 0.5, z};
+		{
+			// AC-style: the design position puts the wheel centre on the axle line, the bump stop bumpstop_up above.
+			const CarSpec::Susp& su = wh.front ? spec_.susp_f : spec_.susp_r;
+			if (su.bumpstop_up > 0.0) wh.mount.y = su.bumpstop_up;
+		}
 		wh.inertia = wh.front ? spec_.wheel_inertia_f : spec_.wheel_inertia_r;
 		wh.spring = wh.front ? spec_.spring_f : spec_.spring_r;
 		wh.bump = wh.front ? spec_.bump_f : spec_.bump_r;
 		wh.rebound = wh.front ? spec_.rebound_f : spec_.rebound_r;
 		wh.tire.Configure(wh.front ? spec_.tire_f : spec_.tire_r);
 	}
+	// Suspension geometry (AC hardpoints): wheel path, camber, bump steer and kingpin axes from the linkage.
+	ffb_torque_ref = spec_.ffb_torque_ref;
+	ffb_torque_exp = spec_.ffb_torque_exp;
+	kin_f_.Build(spec_.geom_f);
+	kin_r_.Build(spec_.geom_r);
+	for (WheelState& wh : wheels_) {
+		const CarSpec::Susp& su = wh.front ? spec_.susp_f : spec_.susp_r;
+		if (su.bumpstop_up > 0.0) {
+			// AC-style: compression 0 = droop limit, design position bumpstop_dn above it.
+			wh.c_design = su.bumpstop_dn;
+			continue;
+		}
+		const double share = wh.front ? 1.0 - spec_.com_from_front / spec_.wheelbase : spec_.com_from_front / spec_.wheelbase;
+		wh.c_design = Clamp(0.5 * spec_.mass * kGravity * share / wh.spring, 0.0, wh.travel);
+	}
+	if (kin_f_.Valid() && kin_f_.MaxSteer() > 0.01)
+		steer_ratio_ = std::fmin(spec_.steer_lock, kin_f_.MaxSteer()) / Deg2Rad(spec_.rim_lock_deg);
 	Reset(Vec3(0, 0, 0), Mat3::Identity());
+	ResetTires(air_t + 5.0);
+}
+
+void Vehicle::ResetTires(double temp) {
+	for (WheelState& wh : wheels_) wh.tire.Reset(wh.ts, temp);
 }
 
 void Vehicle::Reset(const Vec3& origin, const Mat3& rot) {
@@ -216,6 +258,24 @@ void Vehicle::SubStep(double dt, World& world) {
 
 	UpdateDrivetrain(dt);
 
+	// Tyre heat, pressure, wear and slip relaxation, once per body step with the forces just solved.
+	for (WheelState& wh : wheels_) {
+		TireStepInput ti;
+		ti.contact = wh.contact;
+		ti.fz = wh.fz;
+		ti.fx = wh.fx;
+		ti.fy = wh.fy;
+		ti.v_long = wh.v_long;
+		ti.v_lat = wh.v_lat;
+		ti.omega = wh.omega;
+		ti.radius = wh.radius;
+		const double vden = std::fabs(wh.v_long) > 3.0 ? std::fabs(wh.v_long) : 3.0;
+		ti.slip_angle = std::atan2(wh.v_lat, vden);
+		ti.air_t = air_t;
+		ti.road_t = road_t;
+		wh.tire.Step(wh.ts, ti, dt);
+	}
+
 	// Tyre + suspension forces.
 	for (WheelState& wh : wheels_) {
 		if (!wh.contact) continue;
@@ -230,7 +290,25 @@ void Vehicle::SubStep(double dt, World& world) {
 	// Aero drag + rolling resistance.
 	const double speed = vel_.Length();
 	if (speed > 0.1) {
-		force_acc_ -= vel_ * (0.5 * 1.2 * spec_.cda * speed + 0.012 * spec_.mass * kGravity / (speed > 1.0 ? speed : 1.0));
+		if (spec_.wings.empty()) {
+			force_acc_ -= vel_ * (0.5 * 1.2 * spec_.cda * speed);
+		} else {
+			// Aero elements: lift from the forward airflow (fades as the car goes sideways), drag along the
+			// velocity; angle of attack follows the airflow's incidence (pitch, heave); forces at each element.
+			const Vec3 lv = rot_.TMul(vel_);
+			const double v_fwd = -lv.z;
+			const double incidence = Rad2Deg(std::atan2(-lv.y, std::fabs(v_fwd) > 0.5 ? std::fabs(v_fwd) : 0.5));
+			const double q_lift = 0.5 * 1.225 * v_fwd * v_fwd, q_drag = 0.5 * 1.225 * speed * speed;
+			const Vec3 vdir = vel_ / speed;
+			for (const CarSpec::Wing& wg : spec_.wings) {
+				const double aoa = wg.angle + incidence;
+				const double cl = Interp(wg.cl_aoa, wg.cl, aoa), cd = Interp(wg.cd_aoa, wg.cd, aoa);
+				const Vec3 f = up * (-q_lift * wg.area * cl * wg.cl_gain) - vdir * (q_drag * wg.area * cd * wg.cd_gain);
+				force_acc_ += f;
+				torque_acc_ += (rot_ * wg.pos).Cross(f);
+			}
+		}
+		force_acc_ -= vel_ * (0.012 * spec_.mass * kGravity / (speed > 1.0 ? speed : 1.0));
 	}
 	force_acc_ += Vec3(0, -kGravity * spec_.mass, 0);
 
@@ -327,6 +405,22 @@ void Vehicle::UpdateSteering(double dt) {
 	} else {
 		steer_angle_ = Clamp(target, -lock, lock);
 	}
+	// Kinematic steering: rack position from the steering angle; each wheel's steer, camber and kingpin
+	// axis come from the linkage at its current travel (Ackermann and bump steer are the geometry's).
+	const double rack = kin_f_.Valid() ? kin_f_.RackForSteer(Clamp(steer_angle_, -kin_f_.MaxSteer(), kin_f_.MaxSteer())) : 0.0;
+	for (WheelState& wh : wheels_) {
+		const KinTable& kt = wh.front ? kin_f_ : kin_r_;
+		if (!kt.Valid()) continue;
+		const KinSample k = kt.Sample(wh.compression - wh.c_design, wh.front ? rack : 0.0, !wh.left);
+		wh.steer = k.steer;
+		wh.camber = k.camber;
+		wh.kin_centre = k.centre;
+		wh.kp_point = k.kp_point;
+		wh.kp_axis = k.kp_axis;
+		wh.ts.camber = k.camber;
+		wh.ts.incl = wh.left ? -k.camber : k.camber;
+	}
+	if (kin_f_.Valid()) return;
 	// Ackermann: inner wheel turns more, blended with parallel steer.
 	const double L = spec_.wheelbase, t = spec_.track_f, ack = spec_.ackermann;
 	for (WheelState& wh : wheels_) {
@@ -345,7 +439,7 @@ void Vehicle::UpdateSuspension(World& world, double dt) {
 	const Vec3 up = Up();
 	const Vec3 origin = Origin();
 	for (WheelState& wh : wheels_) {
-		const Vec3 from = origin + rot_ * wh.mount;
+		const Vec3 from = origin + rot_ * (wh.mount + Vec3(wh.kin_centre.x, 0.0, wh.kin_centre.z));
 		const double length = wh.travel + wh.radius;
 		GroundHit hit = world.Raycast(from, from - up * length);
 		wh.prev_compression = wh.compression;
@@ -359,7 +453,9 @@ void Vehicle::UpdateSuspension(World& world, double dt) {
 		wh.point = hit.point;
 		wh.normal = hit.normal.Normalized();
 		wh.surface = hit.surface;
-		wh.compression = Clamp(length - (hit.point - from).Length(), 0.0, wh.travel);
+		// AC-style suspension: compression may run past the bump stop (its stiff spring pushes back).
+		const bool ac_susp = (wh.front ? spec_.susp_f : spec_.susp_r).bumpstop_up > 0.0;
+		wh.compression = Clamp(length - (hit.point - from).Length(), 0.0, ac_susp ? wh.travel + 0.08 : wh.travel);
 	}
 	// Spring + damper + anti-roll bars.
 	for (int axle = 0; axle < 2; ++axle) {
@@ -371,9 +467,25 @@ void Vehicle::UpdateSuspension(World& world, double dt) {
 			WheelState& wh = k == 0 ? l : r;
 			if (!wh.contact) continue;
 			const double vel = (wh.compression - wh.prev_compression) / dt;
-			const double damp = vel > 0.0 ? wh.bump : wh.rebound;
-			double f = wh.spring * wh.compression + damp * vel;
-			if (wh.compression > wh.travel * 0.92) f += (wh.compression - wh.travel * 0.92) * wh.spring * 12.0;   // bump stop
+			const CarSpec::Susp& su = wh.front ? spec_.susp_f : spec_.susp_r;
+			double f;
+			if (su.bumpstop_up > 0.0) {
+				// Spring from the design position, two-stage damper, damped bump stop / packers.
+				const double x = wh.compression - wh.c_design;
+				f = wh.spring * x + su.prog * x * std::fabs(x);
+				const double slow = vel > 0.0 ? wh.bump : wh.rebound;
+				const double fast = vel > 0.0 ? su.bump_fast : su.rebound_fast;
+				const double thr = vel > 0.0 ? su.bump_thr : su.rebound_thr;
+				const double av = std::fabs(vel);
+				f += Sign(vel) * (fast > 0.0 && av > thr ? slow * thr + fast * (av - thr) : slow * av);
+				const double stop = su.packer_range > 0.0 ? std::fmin(su.packer_range, wh.travel) : wh.travel;
+				const double into = wh.compression - stop * 0.999;
+				if (into > 0.0) f += su.stop_rate * into + (vel > 0.0 ? su.stop_damp * vel : 0.0);
+			} else {
+				const double damp = vel > 0.0 ? wh.bump : wh.rebound;
+				f = wh.spring * wh.compression + damp * vel;
+				if (wh.compression > wh.travel * 0.92) f += (wh.compression - wh.travel * 0.92) * wh.spring * 12.0;   // bump stop
+			}
 			f += k == 0 ? arb_f : -arb_f;
 			const double tilt = up.Dot(wh.normal);
 			wh.fz = (f > 0.0 ? f : 0.0) * (tilt > 0.2 ? tilt : 0.2);
@@ -432,14 +544,17 @@ void Vehicle::CenterCoupling(double t_out, double dt) {
 	wheels_[3].drive_torque += t_lock;
 }
 
-Vec2 Vehicle::TireForce(WheelState& wh, double omega) const {
+Vec2 Vehicle::TireForce(WheelState& wh, double omega, double dt) const {
 	const double grip = GetSurfaceInfo(wh.surface).grip;
 	const double vden = std::fabs(wh.v_long) > 3.0 ? std::fabs(wh.v_long) : 3.0;
 	const double sr = (omega * wh.radius - wh.v_long) / vden;
-	const double sa = std::atan2(wh.v_lat, vden);
+	const double speed = std::sqrt(wh.v_long * wh.v_long + wh.v_lat * wh.v_lat);
+	const double sa = wh.tire.RelaxedSlipAngle(std::atan2(wh.v_lat, vden), speed, dt, wh.ts);
+	const double slide_x = omega * wh.radius - wh.v_long;
+	const double v_slide = std::sqrt(slide_x * slide_x + wh.v_lat * wh.v_lat);
 	wh.slip_ratio = sr;
 	wh.slip_angle = sa;
-	return wh.tire.Compute(sr, sa, wh.fz, grip);
+	return wh.tire.Compute(sr, sa, wh.fz, grip, v_slide, wh.ts);
 }
 
 // Implicit wheel-spin solve: stable with stiff tyres at a modest rate.
@@ -451,9 +566,9 @@ void Vehicle::SolveWheel(WheelState& wh, double brake_t, double dt) {
 		return;
 	}
 	const double w0 = wh.omega;
-	const Vec2 f0 = TireForce(wh, w0);
+	const Vec2 f0 = TireForce(wh, w0, dt);
 	const double eps = 0.05;
-	const Vec2 f1 = TireForce(wh, w0 + eps);
+	const Vec2 f1 = TireForce(wh, w0 + eps, dt);
 	double k = (f1.x - f0.x) / eps;   // dFx/domega
 	if (k < 0.0) k = 0.0;
 	const double denom = wh.inertia + dt * wh.radius * k;
@@ -462,7 +577,7 @@ void Vehicle::SolveWheel(WheelState& wh, double brake_t, double dt) {
 	if (std::fabs(w1) <= dw_brake) w1 = 0.0;
 	else w1 -= Sign(w1) * dw_brake;
 	wh.omega = w1;
-	const Vec2 f = TireForce(wh, w1);
+	const Vec2 f = TireForce(wh, w1, dt);
 	wh.fx = f.x;
 	wh.fy = f.y;
 }
@@ -599,13 +714,12 @@ void Vehicle::ApplyExternal(const ExternalState& s, double dt) {
 	} else {
 		f = s.rack_force / s.rack_force_ref;
 	}
-	const double moving = Clamp((speed - 0.5) / 3.0, 0.0, 1.0);
-	f *= moving;
+	f += FfbCommon(dt, s.steer_torque_ref > 0.0 ? s.steer_torque_ref : 84.0);
 
-	// Road feel (AC's "road" effect, physically motivated): the steering geometry turns a quick change in
-	// one front wheel's load (a bump, a seam, a kerb edge) into a kick at the rim. High-pass each front
-	// load (60 ms) and feed the left-right difference; + = the right wheel loaded -> rim pushed right.
-	double kerb = 0.0, slip = 0.0;
+	// Road feel (physically motivated, on top of AC's road buzz in FfbCommon): the steering geometry turns
+	// a quick change in one front wheel's load (a bump, a seam, a kerb edge) into a kick at the rim.
+	// High-pass each front load (60 ms) and feed the left-right difference; + = the right wheel loaded ->
+	// rim pushed right.
 	{
 		double hp[2];
 		const double a = Clamp(dt / 0.06, 0.0, 1.0);
@@ -614,24 +728,96 @@ void Vehicle::ApplyExternal(const ExternalState& s, double dt) {
 			if (ffb_fz_lp_[k] <= 0.0) ffb_fz_lp_[k] = wh.fz;
 			ffb_fz_lp_[k] += (wh.fz - ffb_fz_lp_[k]) * a;
 			hp[k] = wh.fz - ffb_fz_lp_[k];
-			if (wh.contact && wh.surface == Surface::Kerb) kerb += 0.5;
-			// Past the front tyres' peak (~6 deg on street tyres): the scrubbing tread buzzes.
-			if (wh.contact) slip += 0.5 * Clamp((std::fabs(wh.slip_angle) - 0.10) / 0.15, 0.0, 1.0) * Clamp(speed / 10.0, 0.0, 1.0);
 		}
 		const double ref = spec_.mass * kGravity * 0.25;
-		f += ffb_fx.road * 0.6 * Clamp((hp[1] - hp[0]) / ref, -0.5, 0.5) * moving;
+		f += ffb_fx.road * 0.6 * Clamp((hp[1] - hp[0]) / ref, -0.5, 0.5);
 	}
-	// Kerb rumble ~ stripe spacing 0.6 m; tread buzz ~ 40 Hz.
-	const double kerb_amp = ffb_fx.kerb * 0.35 * kerb * moving, slip_amp = ffb_fx.slip * 0.12 * slip;
-	ffb_vib_amp_ = std::max(kerb_amp, slip_amp);
-	ffb_vib_hz_ = kerb_amp >= slip_amp ? Clamp(speed / 0.6, 8.0, 60.0) : 40.0;
+	f *= ffb_fade_;
 	if (ffb_jolt_t_ > 0.0) {
 		ffb_jolt_t_ -= dt;
 		f += ffb_jolt_;
 	}
 	ffb_force_ = Clamp(f, -1.0, 1.0);
-	ffb_damper_ = Lerp(0.45, 0.0, Clamp(speed / 8.0, 0.0, 1.0));   // none at speed: a damper slowed the rim winding into countersteer (owner reached ~half of AC's countersteer)
+	// AC (owner's DAMPER_GAIN 1, DAMPER_MIN_LEVEL 0): the wheel damper fades out by 10 km/h. None at
+	// speed: a damper slowed the rim winding into countersteer (owner reached ~half of AC's countersteer).
+	ffb_damper_ = Lerp(0.45, 0.0, Clamp(speed / (10.0 / 3.6), 0.0, 1.0));
 	ffb_spring_ = Lerp(0.12, 0.0, Clamp(speed / 5.0, 0.0, 1.0));
+}
+
+double Vehicle::FfbCommon(double dt, double torque_ref) {
+	const double speed = Speed();
+	// ACC (DICarControl::sendFF): the whole force fades in from 1 to 6 km/h - below that the tyres'
+	// creep (camber, rolling back) would shove a parked wheel.
+	ffb_fade_ = Clamp((speed * 3.6 - 1.0) * 0.2, 0.0, 1.0);
+
+	// Vertical acceleration for the road buzz, smoothed over 20 ms (frame-to-frame velocity noise).
+	double steer = 0.0, omega_sum = 0.0, inertia = 0.0;
+	int fronts = 0;
+	for (const WheelState& wh : wheels_) {
+		if (!wh.front) continue;
+		steer += wh.steer;
+		omega_sum += std::fabs(wh.omega);
+		inertia += wh.inertia;
+		++fronts;
+	}
+	if (fronts > 0) {
+		steer /= fronts;
+		inertia /= fronts;
+	}
+	const bool have = ffb_have_prev_ && dt > 1e-6;
+	const double vert_g = have ? (vel_ - ffb_prev_vel_).Dot(Up()) / dt / kGravity : 0.0;
+	ffb_vert_g_ += (vert_g - ffb_vert_g_) * Clamp(dt / 0.02, 0.0, 1.0);
+	// Steering moves once per frame but this runs every substep: smooth the rate over 20 ms too.
+	const double raw_rate = have ? (steer - ffb_prev_steer_) / dt : 0.0;
+	ffb_steer_rate_ += (raw_rate - ffb_steer_rate_) * Clamp(dt / 0.02, 0.0, 1.0);
+	const double steer_rate = ffb_steer_rate_;
+	ffb_prev_vel_ = vel_;
+	ffb_prev_steer_ = steer;
+	ffb_have_prev_ = true;
+	// AC Car::getSteerFF "gyro": resists steering speed in proportion to front wheel spin
+	// (I * |w_FL + w_FR| * steer rate, N m), here scaled to the wheel's full-force torque.
+	const double gyro = -ffb_fx.gyro * inertia * omega_sum * steer_rate / (torque_ref > 1.0 ? torque_ref : 84.0);
+
+	// Vibrations as AC builds them (Car::pollControls), all faded in over the first 1 m/s.
+	const double on = Clamp(speed, 0.0, 1.0);
+	bool kerb = false, fronts_loaded = fronts > 0;
+	double slip = 0.0;
+	for (const WheelState& wh : wheels_) {
+		if (wh.front && wh.fz < 1.0) fronts_loaded = false;
+		if (!wh.contact) continue;
+		if (wh.surface == Surface::Kerb) kerb = true;
+		// Normalised slip (1 = at the tyre's peak), any wheel.
+		const TireParams& tp = wh.tire.Params();
+		const double nd = std::hypot(wh.slip_angle / tp.peak_slip_angle, wh.slip_ratio / tp.peak_slip_ratio);
+		slip = std::fmax(slip, 0.75 * nd);
+	}
+	if (slip <= 1.0) slip *= slip;
+	// Kerb: sawtooth over distance (AC: the surface's VIBRATION_LENGTH; stripes ~0.6 m), any wheel on a
+	// kerb while both fronts carry load.
+	FfbVib& vk = ffb_vib_[kVibKerb];
+	vk.wave = FfbWave::Saw;
+	vk.amp = kerb && fronts_loaded ? ffb_fx.kerb * 0.6 * on : 0.0;
+	vk.hz = Clamp(speed / 0.6, 1.0, 200.0);
+	// Road buzz: AC's "road" = sin(30 rad per metre travelled) x |vertical g|. Half strength here: the
+	// same gain also drives the load-difference kick (ApplyExternal).
+	FfbVib& vr = ffb_vib_[kVibRoad];
+	vr.wave = FfbWave::Sine;
+	vr.amp = ffb_fx.road * 0.5 * Clamp(std::fabs(ffb_vert_g_), 0.0, 1.0) * on;
+	vr.hz = Clamp(speed * 30.0 / kTau, 1.0, 200.0);
+	// Tyre slip: 0.4 x (0.75 x normalised slip)^2 (linear past 1), 120 rad/s = 19 Hz.
+	FfbVib& vs = ffb_vib_[kVibSlip];
+	vs.wave = FfbWave::Sine;
+	vs.amp = ffb_fx.slip * Clamp(0.4 * slip, 0.0, 1.0) * on;
+	vs.hz = 120.0 / kTau;
+	ffb_vib_amp_ = 0.0;
+	ffb_vib_hz_ = 0.0;
+	for (const FfbVib& v : ffb_vib_) {
+		if (v.amp > ffb_vib_amp_) {
+			ffb_vib_amp_ = v.amp;
+			ffb_vib_hz_ = v.hz;
+		}
+	}
+	return gyro;
 }
 
 void Vehicle::UpdateDrivetrain(double dt) {
@@ -665,6 +851,36 @@ void Vehicle::UpdateDrivetrain(double dt) {
 	for (int s = 0; s < kWheelSubsteps; ++s) {
 		const double te = EngineTorque(Rpm(), throttle);
 		double t_clutch = 0.0;
+		if (spec_.driveline_k > 0.0) {
+			// Flexible driveline: engine -clutch- gearbox input (own inertia) -ratio- shaft spring - diffs.
+			const double ig = spec_.gearbox_inertia > 1e-4 ? spec_.gearbox_inertia : 1e-4;
+			if (ratio != box_ratio_) {   // new gear meshed: the input shaft turns with the output
+				if (std::fabs(ratio) > 0.0) box_omega_ = (DrivenOmega() + 0.0) * ratio;
+				box_ratio_ = ratio;
+			}
+			if (engage > 0.0) {
+				const double t_eq = (engine_omega_ - box_omega_) / (sub_dt * (1.0 / ie + 1.0 / ig));
+				const double cap = spec_.clutch_nm * engage;
+				t_clutch = Clamp(t_eq, -cap, cap);
+			}
+			double t_shaft = 0.0;
+			if (std::fabs(ratio) > 0.0) {
+				const double rel = box_omega_ / ratio - DrivenOmega();
+				// Semi-implicit: the twist this substep counts in the spring force.
+				shaft_twist_ += rel * sub_dt;
+				t_shaft = spec_.driveline_k * shaft_twist_ + spec_.driveline_c * rel;
+			} else {
+				shaft_twist_ = 0.0;
+			}
+			box_omega_ += (t_clutch - (std::fabs(ratio) > 0.0 ? t_shaft / ratio : 0.0)) / ig * sub_dt;
+			engine_omega_ += (te - t_clutch) / ie * sub_dt;
+			if (engine_omega_ < 0.0) engine_omega_ = 0.0;
+			shaft_torque_ = t_shaft;
+			for (WheelState& wh : wheels_) wh.drive_torque = 0.0;
+			if (front_driven) AxleDiff(wheels_[0], wheels_[1], t_shaft * front_share, sub_dt);
+			if (rear_driven) AxleDiff(wheels_[2], wheels_[3], t_shaft * (1.0 - front_share), sub_dt);
+			if (spec_.layout == Layout::AWD) CenterCoupling(t_shaft, sub_dt);
+		} else {
 		if (engage > 0.0 && std::fabs(ratio) > 0.0) {
 			const double w_in = DrivenOmega() * ratio;
 			const double i_dl = i_driven / (ratio * ratio);
@@ -680,6 +896,7 @@ void Vehicle::UpdateDrivetrain(double dt) {
 		if (front_driven) AxleDiff(wheels_[0], wheels_[1], t_out * front_share, sub_dt);
 		if (rear_driven) AxleDiff(wheels_[2], wheels_[3], t_out * (1.0 - front_share), sub_dt);
 		if (spec_.layout == Layout::AWD) CenterCoupling(t_out, sub_dt);
+		}
 
 		for (int i = 0; i < 4; ++i) {
 			WheelState& wh = wheels_[static_cast<size_t>(i)];
@@ -739,9 +956,7 @@ void Vehicle::ComputeFfb(double dt) {
 		// which pulls the rim right (+).
 		slip_sum += wh.slip_angle * wh.fz;
 		fz_sum += wh.fz;
-		if (wh.surface == Surface::Kerb) {
-			rumble += std::sin(ffb_time_ * kTau * 22.0) * 0.12 * Clamp(speed / 15.0, 0.0, 1.0);
-		} else if (!GetSurfaceInfo(wh.surface).road) {
+		if (wh.surface != Surface::Kerb && !GetSurfaceInfo(wh.surface).road) {
 			rng_ = rng_ * 1664525u + 1013904223u;
 			const double r = static_cast<double>(rng_ >> 8) / 16777216.0;
 			rumble += (r - 0.5) * 0.12 * Clamp(speed / 10.0, 0.0, 1.0);
@@ -749,21 +964,45 @@ void Vehicle::ComputeFfb(double dt) {
 	}
 	const double static_front = spec_.mass * kGravity * (1.0 - spec_.com_from_front / spec_.wheelbase);
 	double f = 0.0;
-	if (fz_sum > 1.0) {
+	if (kin_f_.Valid() && steer_ratio_ > 0.0) {
+		// Steering torque: each front tyre's force (applied a pneumatic trail behind the contact patch) about
+		// its kingpin axis, through the steering ratio to the column; + = turns the rim right.
+		double tau = 0.0;
+		const Vec3 o = Origin();
+		for (const WheelState& wh : wheels_) {
+			if (!wh.front || !wh.contact) continue;
+			const Vec3 design = wh.mount - Vec3(0.0, wh.travel - wh.c_design, 0.0);
+			const Vec3 kp = o + rot_ * (design + wh.kp_point);
+			const Vec3 axis = rot_ * wh.kp_axis;
+			const Vec3 force = wh.dir_f * wh.fx + wh.dir_s * wh.fy + wh.normal * wh.fz;   // load too: caster / KPI jacking
+			const Vec3 at = wh.point - wh.dir_f * wh.tire.PneumaticTrail(wh.slip_ratio, wh.slip_angle);
+			tau += (at - kp).Cross(force).Dot(axis);
+		}
+		steer_torque_ = -tau * steer_ratio_ - ffb_rim_damp * (steer_ratio_ > 0.0 ? ffb_steer_rate_ / steer_ratio_ : 0.0);
+		// Fitted on the owner's AC recordings (BDC Miata, Brooklyn; ac_replay ffb): AC's final_ff ~ column
+		// torque / 95 N m in slides and drifts (corr 0.87), linear.
+		const double ax = std::pow(std::fabs(steer_torque_) / ffb_torque_ref, ffb_torque_exp);
+		const double x = steer_torque_ < 0.0 ? -ax : ax;
+		f = x / std::sqrt(std::sqrt(1.0 + x * x * x * x));
+		// Steering-angle shaping, fitted to AC's wheel force by wheel position (AC is flatter than our kingpin
+		// model across the wheel): 0.3x at centre, 1.0x from 0.4 of lock. Switch off with ffb_steer_shape = false.
+		if (ffb_steer_shape) f *= Clamp(0.25 + 1.85 * std::fabs(in.steer), 0.3, 1.0);
+	} else if (fz_sum > 1.0) {
 		// Heavier front (braking, bumps) = heavier rack, lighter when it unloads.
 		const double load = Clamp(fz_sum / (static_front > 1000.0 ? static_front : 1000.0), 0.3, 1.6);
 		f = FfbCurve(Rad2Deg(slip_sum / fz_sum)) * load;
 	}
-	// Below walking pace the tyres' slip comes from creep (camber, rolling
-	// back), not steering, and would shove the wheel to one side: fade it out
-	// and let a light static spring (tyre scrub) centre it instead.
-	f *= Clamp((speed - 0.5) / 3.0, 0.0, 1.0);
+	f += FfbCommon(dt, 84.0);
+	// Below walking pace the tyres' slip comes from creep (camber, rolling back), not steering, and would
+	// shove the wheel to one side: FfbCommon's fade takes it out and a light static spring (tyre scrub)
+	// centres it instead.
+	f *= ffb_fade_;
 	if (ffb_jolt_t_ > 0.0) {
 		ffb_jolt_t_ -= dt;
 		f += ffb_jolt_;
 	}
 	ffb_force_ = Clamp(f + rumble, -1.0, 1.0);
-	ffb_damper_ = Lerp(0.45, 0.0, Clamp(speed / 8.0, 0.0, 1.0));   // none at speed: a damper slowed the rim winding into countersteer (owner reached ~half of AC's countersteer)
+	ffb_damper_ = Lerp(0.45, 0.0, Clamp(speed / (10.0 / 3.6), 0.0, 1.0));   // AC: fades out by 10 km/h; none at speed (owner)
 	ffb_spring_ = Lerp(0.12, 0.0, Clamp(speed / 5.0, 0.0, 1.0));   // AC: almost none parked
 }
 

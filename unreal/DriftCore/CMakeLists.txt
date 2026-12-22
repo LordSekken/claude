@@ -10,6 +10,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 add_library(DriftCore STATIC
 	src/CarSpec.cpp
 	src/Json.cpp
+	src/Suspension.cpp
 	src/Tire.cpp
 	src/Vehicle.cpp
 )

@@ -219,8 +219,8 @@ func test_ac_import() -> void:
 		check(int(res.spec.gears.size()) == 5, "AC gears imported")
 		var tf: Dictionary = r.build.tune.tire_front
 		var tr: Dictionary = r.build.tune.tire_rear
-		check(absf(float(tf.get("mu_lat", 0)) - 1.225) < 0.001 and absf(float(tr.get("mu_lat", 0)) - 1.125) < 0.001,
-			"AC default compound, DY0+DY1*3.5kN: front %s rear %s" % [tf.get("mu_lat"), tr.get("mu_lat")])
+		check(absf(float(tf.get("mu_lat", 0)) - 1.3125) < 0.001 and absf(float(tr.get("mu_lat", 0)) - 1.2125) < 0.001,
+			"AC default compound, DY0+DY1*3500/2000: front %s rear %s" % [tf.get("mu_lat"), tr.get("mu_lat")])
 		check(absf(float(tf.get("peak_slip_angle_deg", 0)) - 11.7 * 0.75) < 0.001, "AC compound peak slip angle (x0.75, AC-calibrated)")
 		check(absf(float(res.spec.cg_height) - 0.3565) < 0.003, "AC CG height = radius - BASEY - rest sag: %s" % res.spec.cg_height)
 		check(absf(float(res.spec.handbrake_torque) - 5200.0) < 1.0, "AC HANDBRAKE_TORQUE is per wheel: %s" % res.spec.handbrake_torque)

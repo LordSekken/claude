@@ -2,6 +2,7 @@
 
 In the Unreal editor: Output Log -> switch the input box from "Cmd" to "Python" and run
     py "<project>/Scripts/build_track_level.py" "C:/path/to/shinamoyama"
+    py "<project>/Scripts/build_track_level.py" --fix-materials brooklyn_park   (only fix an imported AC track's colours)
 (no argument = every folder in <project>/Tracks/). It:
   - imports <id>.glb into /Game/Tracks/<id> with per-triangle collision
   - downloads CC0 photo-scanned PBR textures from Poly Haven (cached in
@@ -264,6 +265,33 @@ def import_track(folder):
     return track_id, meshes
 
 
+def fix_ac_materials(dest):
+    """Assetto Corsa tracks: the texture is the surface colour.
+
+    A kn5 material's ksDiffuse is a light multiplier, not a colour (AC's track shaders light a pixel as
+    txDiffuse * (ksAmbient * ambient + ksDiffuse * sun * N.L) under very bright lights). Drift Lab's
+    exporter wrote it as the glTF base colour, so a typical 0.2 became 0.033 linear: every surface ~3 %
+    as bright as its texture, the sky reflection on top -> washed-out grey. Reset the factor to white
+    (alpha kept) on every textured material."""
+    fixed = 0
+    for p in eal.list_assets(dest, recursive=True):
+        a = eal.load_asset(p)
+        if not isinstance(a, unreal.MaterialInstanceConstant):
+            continue
+        textured = any(str(t.get_editor_property("parameter_info").get_editor_property("name")) == "BaseColorTexture"
+                       and t.get_editor_property("parameter_value") for t in a.get_editor_property("texture_parameter_values"))
+        if not textured:
+            continue
+        alpha = 1.0
+        for v in a.get_editor_property("vector_parameter_values"):
+            if str(v.get_editor_property("parameter_info").get_editor_property("name")) == "BaseColorFactor":
+                alpha = v.get_editor_property("parameter_value").a
+        mel.set_material_instance_vector_parameter_value(a, "BaseColorFactor", unreal.LinearColor(1.0, 1.0, 1.0, alpha))
+        eal.save_loaded_asset(a, only_if_is_dirty=False)
+        fixed += 1
+    log("AC materials: base colour factor -> white on %d textured materials" % fixed)
+
+
 def set_collision(mesh, enabled):
     try:
         body = mesh.get_editor_property("body_setup")
@@ -353,6 +381,8 @@ def build(folder):
             info = json.load(f)
     # Assetto Corsa tracks keep their own textures (keep_materials).
     keep_materials = bool(info.get("keep_materials", False))
+    if keep_materials:
+        fix_ac_materials("/Game/Tracks/" + track_id)
     level_path = "/Game/Maps/" + track_id
     les, eas = open_fresh_level(level_path)
     markers = {}
@@ -410,6 +440,11 @@ def build(folder):
 
 def main():
     args = [a for a in sys.argv[1:] if a.strip()]
+    if args and args[0] == "--fix-materials":
+        # Only repair an already-imported AC track's materials (no re-import): --fix-materials <track id>
+        for track_id in args[1:]:
+            fix_ac_materials("/Game/Tracks/" + track_id)
+        return
     folders = args
     if not folders:
         root = os.path.join(PROJECT, "Tracks")

@@ -253,6 +253,8 @@ func _material(id: int) -> Material:
 			sm.set_shader_parameter("diffuse_k", clampf(float(p0.ksDiffuse[0]) if p0.has("ksDiffuse") else 1.0, 0.3, 1.5))
 			var se := float(p0.ksSpecularEXP[0]) if p0.has("ksSpecularEXP") else 30.0
 			sm.set_shader_parameter("rough", clampf(1.0 - log(maxf(se, 1.0)) / 6.0, 0.08, 0.9))
+			if s0.has("txNormal"):
+				sm.set_meta("ac_normal", texture(s0.txNormal))
 			mat_cache[id] = sm
 			return sm
 	var m := StandardMaterial3D.new()
@@ -267,7 +269,10 @@ func _material(id: int) -> Material:
 		if samplers.has("txDiffuse"):
 			m.albedo_texture = texture(samplers.txDiffuse)
 		# AC normal maps are often DXT5nm-swizzled; Godot reads those as tilted
-		# normals that darken the paint, so they're skipped.
+		# normals that darken the paint, so they aren't drawn here. Exporters
+		# convert them (UnrealCarExporter._normal_plain).
+		if samplers.has("txNormal"):
+			m.set_meta("ac_normal", texture(samplers.txNormal))
 		var spec := float(props.ksSpecular[0]) if props.has("ksSpecular") else 0.2
 		var spec_exp := float(props.ksSpecularEXP[0]) if props.has("ksSpecularEXP") else 20.0
 		m.roughness = clampf(1.0 - log(maxf(spec_exp, 1.0)) / 6.0, 0.08, 0.95)

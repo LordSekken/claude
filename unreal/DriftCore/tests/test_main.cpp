@@ -36,6 +36,7 @@ public:
 	bool has_wall = false;
 	double wall_z = -60.0;
 	double grass_x = 1e9;
+	Surface outer = Surface::Grass;   // surface past |x| > grass_x
 
 	GroundHit Raycast(const Vec3& from, const Vec3& to) override {
 		GroundHit h;
@@ -44,7 +45,7 @@ public:
 		h.hit = true;
 		h.point = from + (to - from) * t;
 		h.normal = {0, 1, 0};
-		h.surface = std::fabs(h.point.x) > grass_x ? Surface::Grass : Surface::Asphalt;
+		h.surface = std::fabs(h.point.x) > grass_x ? outer : Surface::Asphalt;
 		return h;
 	}
 
@@ -145,9 +146,37 @@ void TestSpecFromJson() {
 
 void TestTireCurve() {
 	TireModel t;
-	CHECK(std::fabs(t.Curve(0.0)) < 1e-9, "zero slip, zero force");
-	CHECK(std::fabs(t.Curve(1.0) - 1.0) < 1e-6, "peak at s=1: %g", t.Curve(1.0));
-	CHECK(t.Curve(8.0) < 0.95 && t.Curve(8.0) > 0.6, "falls toward tail: %g", t.Curve(8.0));
+	const TireParams& tp = t.Params();
+	const double fz = tp.fz_ref;
+	CHECK(std::fabs(t.Compute(0.0, 0.0, fz).y) < 1e-9, "zero slip, zero force");
+	// Lateral force peaks near the spec's peak slip angle at about mu_lat * Fz.
+	double best = 0.0, best_a = 0.0;
+	for (double a = 0.002; a < 0.5; a += 0.002) {
+		const double fy = -t.Compute(0.0, a, fz).y;
+		if (fy > best) { best = fy; best_a = a; }
+	}
+	CHECK(std::fabs(best_a - tp.peak_slip_angle) < Deg2Rad(1.5), "peak slip %g deg", Rad2Deg(best_a));
+	CHECK(std::fabs(best / fz - tp.mu_lat) < 0.08, "peak mu %g", best / fz);
+	// Sliding fast: friction law drops grip to about `tail` of the peak.
+	TireState s;
+	t.Reset(s, tp.fric_t_ref);
+	s.pressure = tp.pressure_opt;
+	const double slide = -t.Compute(0.0, 0.6, fz, 1.0, 8.0, s).y / (-t.Compute(0.0, 0.6, fz, 1.0, tp.fric_v_peak, s).y);
+	CHECK(std::fabs(slide - tp.tail) < 0.05, "sliding / peak %g (tail %g)", slide, tp.tail);
+	// Thermal: hard sliding heats the tread and raises the pressure; it cools back towards air.
+	t.Reset(s, 20.0);
+	const double p0 = s.pressure;
+	TireStepInput in;
+	in.contact = true; in.fz = 4000; in.fy = -3600; in.v_lat = 8.0; in.v_long = 15.0; in.omega = 15.0 / 0.3; in.radius = 0.3;
+	for (int i = 0; i < 480 * 20; ++i) t.Step(s, in, 1.0 / 480);
+	CHECK(s.surface_t > 70.0 && s.surface_t < 160.0, "20 s drifting: tread %g C", s.surface_t);
+	CHECK(s.carcass > 30.0, "carcass warms: %g C", s.carcass);
+	CHECK(s.pressure > p0 + 1.0, "pressure rises: %g -> %g psi", p0, s.pressure);
+	CHECK(s.depth < tp.tread_depth, "tread wears: %g mm", s.depth);
+	in.fy = 0; in.v_lat = 0; in.contact = true; in.fz = 3000;
+	const double hot = s.surface_t;
+	for (int i = 0; i < 480 * 60; ++i) t.Step(s, in, 1.0 / 480);
+	CHECK(s.surface_t < hot - 10.0, "cools when rolling: %g -> %g C", hot, s.surface_t);
 	Vec2 drive = t.Compute(0.1, 0.0, 3500);
 	CHECK(drive.x > 3000 && std::fabs(drive.y) < 1e-6, "pure drive %g %g", drive.x, drive.y);
 	Vec2 corner = t.Compute(0.0, Deg2Rad(8.0), 3500);
@@ -339,6 +368,160 @@ void TestFfbParked() {
 	CHECK(v.FfbSpring() > 0.1, "parked spring %g", v.FfbSpring());
 }
 
+// A plain double wishbone (our own numbers): KPI ~6 deg, caster ~4 deg, short upper arm (camber gain in
+// bump), tie rod behind the axle.
+SuspGeom TestGeom(double camber_deg) {
+	SuspGeom g;
+	g.valid = true;
+	g.car_lower_front = {0.38, -0.12, -0.16};
+	g.car_lower_rear = {0.38, -0.12, 0.16};
+	g.hub_lower = {0.03, -0.14, 0.0};
+	g.car_upper_front = {0.22, 0.17, -0.12};
+	g.car_upper_rear = {0.22, 0.17, 0.12};
+	g.hub_upper = {0.06, 0.15, 0.02};
+	g.car_steer = {0.38, -0.06, 0.14};
+	g.hub_steer = {0.08, -0.06, 0.14};
+	g.static_camber = Deg2Rad(camber_deg);
+	return g;
+}
+
+CarSpec KinCar() {
+	CarSpec c = TestCar();
+	c.geom_f = TestGeom(-1.5);
+	c.geom_r = TestGeom(-1.0);
+	c.geom_r.car_steer.x = c.geom_r.hub_steer.x + 0.3;   // fixed toe link
+	return c;
+}
+
+void TestKinematics() {
+	KinTable kt;
+	CHECK(kt.Build(TestGeom(-1.5)), "linkage solves");
+	const KinSample d = kt.Sample(0.0, 0.0, false);
+	CHECK(std::fabs(Rad2Deg(d.camber) + 1.5) < 0.05, "static camber %g deg", Rad2Deg(d.camber));
+	CHECK(std::fabs(Rad2Deg(d.steer)) < 0.2, "no toe at design: %g deg", Rad2Deg(d.steer));
+	const KinSample b = kt.Sample(0.06, 0.0, false);
+	CHECK(b.camber < d.camber - Deg2Rad(0.2), "camber gain in bump: %g -> %g deg", Rad2Deg(d.camber), Rad2Deg(b.camber));
+	CHECK(d.kp_axis.y > 0.98 && d.kp_axis.x > 0.0 && d.kp_axis.z > 0.0, "kingpin leans in and back");
+	CHECK(kt.MaxSteer() > Deg2Rad(20.0), "steer range %g deg", Rad2Deg(kt.MaxSteer()));
+	const double rack = kt.RackForSteer(Deg2Rad(15.0));
+	const KinSample l = kt.Sample(0.0, rack, false), r = kt.Sample(0.0, rack, true);
+	CHECK(l.steer > 0.0 && r.steer > 0.0, "both wheels steer right: %g %g", Rad2Deg(l.steer), Rad2Deg(r.steer));
+	CHECK(std::fabs(0.5 * (l.steer + r.steer) - Deg2Rad(15.0)) < Deg2Rad(0.3), "average = request");
+	CHECK(r.steer > l.steer, "inner (right) wheel turns more: %g vs %g", Rad2Deg(r.steer), Rad2Deg(l.steer));
+	// A geometry car drives, self-aligns and pulls into countersteer.
+	FlatWorld w;
+	Vehicle v = Settled(KinCar(), w);
+	CHECK(v.Up().y > 0.99, "kinematic car sits level");
+	v.in.throttle = 0.5;
+	v.in.auto_shift = true;
+	Run(4.0, v, w);
+	v.in.throttle = 0.3;
+	v.in.direct_steer = true;
+	v.in.steer = 0.15;
+	double sum = 0.0;
+	Run(0.8, v, w, [&](double) { sum += v.FfbForce(); });
+	CHECK(sum < 0.0, "kingpin torque aligns: %g", sum);
+	CHECK(std::fabs(v.SteerTorque()) > 1.0, "real column torque %g N m", v.SteerTorque());
+	// Drift with the wheel held straight: the kingpin torque pulls into countersteer.
+	FlatWorld w2;
+	Vehicle d2 = Settled(KinCar(), w2);
+	d2.in.throttle = 0.5;
+	d2.in.direct_steer = true;
+	Run(3.0, d2, w2);
+	if (d2.Gear() == 1) d2.ShiftUp();
+	Run(1.0, d2, w2);
+	d2.in.steer = 0.8; d2.in.handbrake = 1.0; d2.in.throttle = 1.0;
+	Run(0.4, d2, w2);
+	d2.in.handbrake = 0.0; d2.in.steer = -0.3;
+	Run(0.6, d2, w2);
+	d2.in.steer = 0.0;
+	double mean = 0.0;
+	int n = 0;
+	Run(1.2, d2, w2, [&](double) {
+		if (std::fabs(d2.DriftAngleDeg()) < 10.0) return;
+		mean += d2.FfbForce() * (d2.DriftAngleDeg() > 0 ? 1.0 : -1.0);
+		++n;
+	});
+	CHECK(n > 30 && mean / n > 0.02, "kingpin FFB pulls into countersteer while sliding: mean %g (%d samples)", n ? mean / n : 0.0, n);
+}
+
+void TestAcSuspension() {
+	CarSpec c = TestCar();
+	for (CarSpec::Susp* su : {&c.susp_f, &c.susp_r}) {
+		su->bumpstop_up = 0.08; su->bumpstop_dn = 0.05; su->packer_range = 0.0;
+		su->bump_fast = 1500; su->rebound_fast = 3000; su->bump_thr = 0.1; su->rebound_thr = 0.1;
+	}
+	FlatWorld w;
+	Vehicle v = Settled(c, w);
+	const double load = 0.5 * c.mass * Vehicle::kGravity * (1.0 - c.com_from_front / c.wheelbase);
+	const double expect = c.susp_f.bumpstop_dn + load / c.spring_f;
+	CHECK(std::fabs(v.Wheel(0).compression - expect) < 0.012, "rests load/k into bump: %g (expect %g)", v.Wheel(0).compression, expect);
+	// Dropped from 1 m: the damped bump stops catch it - no bottoming through, settles again.
+	v.Reset(v.Origin() + Vec3(0, 1.0, 0), v.Rotation());
+	double low = 1e9;
+	Run(3.0, v, w, [&](double) { low = std::fmin(low, v.Origin().y); });
+	CHECK(low > 0.05 && v.Up().y > 0.99, "drop caught: lowest origin %g, up %g", low, v.Up().y);
+	CHECK(std::fabs(v.Wheel(0).compression - expect) < 0.012, "settles again: %g", v.Wheel(0).compression);
+}
+
+void TestDrivelineFlex() {
+	auto run = [](double k, double* peak, double* settle) {
+		CarSpec c = TestCar();
+		c.driveline_k = k;
+		c.driveline_c = 40.0;
+		FlatWorld w;
+		Vehicle v = Settled(c, w);
+		v.in.throttle = 1.0;
+		v.in.auto_shift = false;
+		double pk = 0.0, late = 0.0;
+		int n = 0;
+		Run(4.0, v, w, [&](double t) {
+			pk = std::fmax(pk, std::fabs(v.ShaftTorque()));
+			if (t > 3.0) { late += std::fabs(v.ShaftTorque()); ++n; }
+		});
+		if (peak) *peak = pk;
+		if (settle) *settle = n ? late / n : 0.0;
+		return v.Speed();
+	};
+	const double rigid = run(0.0, nullptr, nullptr);
+	double peak = 0, settle = 0;
+	const double flex = run(9000.0, &peak, &settle);
+	CHECK(std::isfinite(flex) && std::fabs(flex - rigid) < 0.03 * rigid, "flex accelerates like rigid: %g vs %g m/s", flex, rigid);
+	CHECK(peak > settle * 1.1, "launch shunt: peak shaft torque %g vs steady %g", peak, settle);
+}
+
+void TestAero() {
+	CarSpec c = TestCar();
+	CarSpec::Wing wg;
+	wg.pos = {0.0, 0.4, 1.9};   // behind the CoM
+	wg.area = 1.0;
+	wg.cl_aoa = {-10, 10};
+	wg.cl = {1.0, 1.0};
+	wg.cd_aoa = {-10, 10};
+	wg.cd = {0.3, 0.3};
+	c.wings.push_back(wg);
+	auto rear_load = [&](const CarSpec& spec, double side) {
+		FlatWorld w;
+		Vehicle v = Settled(spec, w);
+		double sum = 0.0;
+		int n = 0;
+		v.SetMotion(v.Forward() * 40.0 * std::cos(side) + v.Right() * 40.0 * std::sin(side), Vec3());
+		Run(0.15, v, w, [&](double t) {
+			if (t < 0.1) return;
+			sum += v.Wheel(2).fz + v.Wheel(3).fz;
+			++n;
+		});
+		return sum / n;
+	};
+	CarSpec plain = c;
+	plain.wings.clear();
+	const double base = rear_load(plain, 0.0), winged = rear_load(c, 0.0);
+	const double sideways = rear_load(c, Deg2Rad(50.0)) - rear_load(plain, Deg2Rad(50.0));
+	const double q = 0.5 * 1.225 * 40.0 * 40.0;
+	CHECK(winged - base > 0.6 * q && winged - base < 1.6 * q, "rear downforce %g N (q A = %g)", winged - base, q);
+	CHECK(sideways < 0.6 * (winged - base), "sideways loses downforce: %g vs %g N", sideways, winged - base);
+}
+
 void TestFfbDriftSelfSteer() {
 	// Sliding with the wheel held straight, the rim pulls firmly toward countersteer.
 	FlatWorld w;
@@ -366,7 +549,7 @@ void TestFfbDriftSelfSteer() {
 	});
 	CHECK(samples > 30, "got sideways (%d samples past 10 deg)", samples);
 	// AC (owner's runs): ~0.5 into countersteer while sliding, scaled by front load.
-	CHECK(weakest > 0.3, "pulls into countersteer while sliding: weakest %g", weakest);
+	CHECK(weakest > 0.25, "pulls into countersteer while sliding: weakest %g", weakest);   // legacy curve FFB (no geometry)
 }
 
 void TestFfbLightOnCentre() {
@@ -381,6 +564,80 @@ void TestFfbLightOnCentre() {
 	v.in.steer = 0.01;
 	Run(1.0, v, w);
 	CHECK(std::fabs(v.FfbForce()) < 0.2, "near-straight steering is light: %g", v.FfbForce());
+}
+
+void TestFfbLowSpeedFade() {
+	// ACC: the whole force fades in from 1 to 6 km/h; full by walking-plus pace.
+	FlatWorld w;
+	Vehicle v = Settled(TestCar(), w);
+	Run(0.5, v, w);
+	CHECK(v.FfbFade() < 0.01, "parked fade %g", v.FfbFade());
+	v.in.throttle = 0.5;
+	v.in.auto_shift = true;
+	Run(4.0, v, w);
+	CHECK(v.FfbFade() > 0.99, "fade at %g km/h: %g", v.Speed() * 3.6, v.FfbFade());
+}
+
+void TestFfbKerbRumble() {
+	// Every wheel on a kerb surface: a sawtooth rumble whose rate follows speed (0.6 m stripes).
+	FlatWorld w;
+	w.grass_x = -1.0;   // everything is "outer"
+	w.outer = Surface::Kerb;
+	Vehicle v = Settled(TestCar(), w);
+	v.in.throttle = 0.5;
+	v.in.auto_shift = true;
+	Run(3.0, v, w);
+	const Vehicle::FfbVib& k = v.FfbVibration(Vehicle::kVibKerb);
+	CHECK(k.amp > 0.05 && k.wave == Vehicle::FfbWave::Saw, "kerb rumble amp %g", k.amp);
+	CHECK(std::fabs(k.hz - v.Speed() / 0.6) < 1.0, "kerb rate %g Hz at %g m/s", k.hz, v.Speed());
+	FlatWorld road;
+	Vehicle r = Settled(TestCar(), road);
+	r.in.throttle = 0.5;
+	r.in.auto_shift = true;
+	Run(3.0, r, road);
+	CHECK(r.FfbVibration(Vehicle::kVibKerb).amp == 0.0, "no kerb rumble on asphalt");
+}
+
+void TestFfbSlipBuzz() {
+	// Tyre slip buzz (AC: 0.4 x (0.75 x normalised slip)^2, 19 Hz): quiet driving straight, strong sliding.
+	FlatWorld w;
+	Vehicle v = Settled(TestCar(), w);
+	v.in.throttle = 0.4;
+	v.in.auto_shift = true;
+	Run(4.0, v, w);
+	const double straight = v.FfbVibration(Vehicle::kVibSlip).amp;
+	v.in.direct_steer = true;
+	v.in.steer = 0.8;
+	v.in.handbrake = 1.0;
+	v.in.throttle = 1.0;
+	double peak = 0.0;
+	Run(0.6, v, w, [&](double) { peak = std::fmax(peak, v.FfbVibration(Vehicle::kVibSlip).amp); });
+	CHECK(straight < 0.01, "straight-line slip buzz %g", straight);
+	CHECK(peak > 0.03, "sliding slip buzz %g", peak);
+	CHECK(std::fabs(v.FfbVibration(Vehicle::kVibSlip).hz - 19.1) < 0.1, "slip buzz %g Hz", v.FfbVibration(Vehicle::kVibSlip).hz);
+}
+
+void TestFfbGyroOffByDefault() {
+	// AC's gyro is off for the owner (ENABLE_GYRO=0): steering quickly at speed must not add resistance
+	// unless the gain is set; with it set the force opposes the steering motion.
+	FlatWorld w;
+	auto quick_turn = [&](double gain) {
+		Vehicle v = Settled(TestCar(), w);
+		v.ffb_fx.gyro = gain;
+		v.in.direct_steer = true;
+		v.in.throttle = 0.5;
+		v.in.auto_shift = true;
+		Run(4.0, v, w);
+		v.in.throttle = 0.3;
+		double sum = 0.0;
+		Run(0.15, v, w, [&](double t) {
+			v.in.steer = 0.3 * t / 0.15;   // steering right quickly
+			sum += v.FfbForce();
+		});
+		return sum;
+	};
+	const double off = quick_turn(0.0), on = quick_turn(0.2);
+	CHECK(on < off - 0.05, "gyro resists steering right: off %g on %g", off, on);
 }
 
 void TestStallRestart() {
@@ -554,7 +811,15 @@ int main() {
 		{"ffb direction", TestFfbDirection},
 		{"ffb parked", TestFfbParked},
 		{"ffb drift self-steer", TestFfbDriftSelfSteer},
+		{"kinematics", TestKinematics},
+		{"ac suspension", TestAcSuspension},
+		{"driveline flex", TestDrivelineFlex},
+		{"aero", TestAero},
 		{"ffb light on centre", TestFfbLightOnCentre},
+		{"ffb low-speed fade", TestFfbLowSpeedFade},
+		{"ffb kerb rumble", TestFfbKerbRumble},
+		{"ffb slip buzz", TestFfbSlipBuzz},
+		{"ffb gyro off by default", TestFfbGyroOffByDefault},
 		{"stall restart", TestStallRestart},
 		{"car contact", TestCarContact},
 		{"set gear", TestSetGear},

@@ -162,12 +162,12 @@ static func import_folder(dir: String) -> Dictionary:
 
 	var tire := func(sec: String) -> Dictionary:
 		var d := {"compound": "sport", "size": null}
-		# Grip at DriftCore's 3.5 kN reference load. Current AC tyres give
-		# mu = D0 + D1 * load_kN; older ones only DY_REF/DX_REF.
+		# Grip at DriftCore's 3.5 kN reference load. Older AC tyres give
+		# mu = D0 + D1 * Fz / 2000 N (per 2 kN, not per kN); newer ones DY_REF/DX_REF.
 		var mu := func(prefix: String) -> float:
 			var d0 := AcIni.f(tyr, sec, prefix + "0", 0.0)
 			if d0 > 0.0:
-				return d0 + AcIni.f(tyr, sec, prefix + "1", 0.0) * 3.5
+				return d0 + AcIni.f(tyr, sec, prefix + "1", 0.0) * 1.75
 			return AcIni.f(tyr, sec, prefix + "_REF", 0.0)
 		var dy: float = mu.call("DY")
 		var dx: float = mu.call("DX")

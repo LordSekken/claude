@@ -10,8 +10,9 @@ vite files) is an unrelated web app.
 - Batch changes; only hand over a new build when a meaningful, tested batch is ready.
 - Give exact click-by-click steps (they're new to GitHub/Unreal). Check instructions are current.
 - Ask before creating files in their Google Drive. Never commit AC mod assets (Kunos/mod content).
-- Don't build a `data.acd` decryptor (Kunos/mod-author protection). Packed AC cars are unpacked by
-  the user in Content Manager ("Unpack data"); the importer should guide them, and maybe launch CM.
+- Personal project (owner, 2026-10-23): unpacking data.acd / ACC paks and reconstructing ACC/AC physics
+  from decompiled code is OK for the owner's own use. Keep all Kunos/mod content and decompiled or
+  reconstructed Kunos code out of git (C:\Dev\ac_re, C:\Dev\acc_recomp); never redistribute it.
 
 ## Layout
 - `drift-sim/` – **Drift Lab** (Godot 4.4.1, GDScript). Garage/car builder, track editor,
@@ -86,8 +87,13 @@ vite files) is an unrelated web app.
 4. Later ideas (not active): own-city tracks from OSM / Gaussian splats (AKASO EK7000 footage),
    traffic, road/roundabout maker.
 
+### Owner's vision update (2026-10-23)
+- One realistic sim for everything: drifting, track racing (GT3 at Spa with Corey - kerb/road feel matters most;
+  AC's kerbs/road felt very different), off-road and rally (owner plans to buy a rally game for reference).
+  Marbles not needed for now.
+
 ### Owner's vision (2026-10-17) - priority order
-- Product: a modern, buy-download-play drift sim (no modding needed) with physics realistic enough that
+- Personal, for fun - NOT a product (owner, 2026-10-22). Originally framed as: a modern, buy-download-play drift sim (no modding needed) with physics realistic enough that
   sim min-maxers (friends Corey, John) prefer it; drift first, then rally stages / GT tracks (Monza, Spa)
   reuse the same "just realistic" physics. Multiplayer with friends is the point. VR that looks good and
   runs well (AC/ACC run badly in VR).
@@ -218,6 +224,147 @@ vite files) is an unrelated web app.
   engine. Known: overrun too loud, idle very quiet, intake layer is ours. Not wired into the game yet.
 - Next: G920 sound (DriftAudio.* compiled, not wired), owner's targeted AC recordings (hands-off release test).
 
+## AC reverse engineering (2026-10-22)
+- REA (rea-agents 6.7.0, MCP for Claude Code via `npx rea-agents setup --client claude_code`) + Ghidra 12.1.4 at
+  `C:\Dev\tools\ghidra_12.1.4_PUBLIC` (REA rejects 12.2) + Temurin JDK 25. Target: AC `acs.exe` (x64; `.bind` =
+  SteamStub entry wrapper, `.text` not encrypted - analyse statically, don't strip the stub). RTTI/profiler names
+  help navigation: `Tyre::addTyreForces`, `Tyre::stepThermalModel`, `TyreThermalModel::step`, `Car::step`.
+- Keep decompiled output and notes outside git (Kunos code); owner says the project is personal, not a product.
+- AC install: `E:\SteamLibrary\steamapps\common\assettocorsa` ships `acs.pdb`; Ghidra/REA doesn't load it, so
+  `C:\Dev\ac_re\pdbsyms.py` dumps public symbols -> `acs_syms.tsv` (name -> VA). Findings in
+  `C:\Dev\ac_re\AC_PHYSICS_NOTES.md` (2026-10-23): SCTM tyre (v10+), old velocity-based brush tyre (v<10; BDC
+  Miata is VERSION=1: XMU hump peaks at ~0.67 FLA, no falloff, camber divides Dy), kingpin-axis steer torque + FFB chain.
+  ACC (`...\Assetto Corsa Competizione`) ships no PDB.
+
+## Owner vision backlog (2026-10-25, not active - big token cost, do when asked)
+- Play: tandem drifting; favourite drift zones (FH5 has better ones - extract when installed); map switcher
+  across FH maps, normal race tracks, Mario Kart tracks; road racing in FH cities; a cops-and-robbers
+  (Hot Pursuit) mode; an arcade-assist setting; planes and multiple vehicle types, ultra realistic.
+- Visuals: 1080p minimum. OSM roads for any picked area (like BeamNG/AC tools) plus building/detail
+  generation from Street View-style reference and AI (note: Street View imagery has licence limits - use for
+  personal reference, don't republish it).
+- Hosting rule: friends-only for extracted assets; public site only for original work or telemetry roads.
+- Rocket League mode (backlog): ball-and-goal game with real cars; first-person / hood / in-car cam (NeckFX head
+  look, follow the ball); x-ray for the ball (car fades or ball outline when occluded). Owner wants to mod
+  Rocket League (no anti-cheat, mods work). Later: mix RL with the AC-style force feedback.
+- Owner: Unreal left open on purpose.
+
+## Own physics at ACC level (2026-10-25, DriftCore, in git) - the ONE physics mode going forward
+- Owner: one physics mode; build ACC/AC-level physics in our own words (no Kunos code), cars should feel
+  basically the same as in AC/ACC; don't open the game until the whole physics is done and tested.
+  Future (not active): Descenders-style downhill biking in the same game.
+- Tyre (Tire.h/.cpp): brush model with combined slip; rubber friction law (bell in log sliding speed,
+  shifts with temperature; floor from `tail`); compound temperature window; rotating 3x16 tread ring +
+  carcass + gas (ideal-gas pressure); pressure grip/stiffness; camber thrust + camber grip window;
+  pneumatic trail; lateral relaxation; Archard wear. Per-wheel TireState in WheelState; Vehicle::ResetTires.
+- Suspension kinematics (Suspension.h/.cpp): AC hardpoints (DWB / strut) -> linkage solved at load into
+  travel x rack tables (wheel centre, camber, steer, kingpin axis; rack range auto-limited to reach).
+  Car JSON geom_f/geom_r: drift-sim/tools/add_suspension_geometry.py <ac data dir> <car.json> (left wheel,
+  body axes; AC (x,y,z) -> (x,y,-z)). rim_lock_deg (450). Steering: rack from steer angle, per-wheel steer /
+  camber from geometry (falls back to Ackermann without geometry).
+- FFB: column torque = sum over fronts of ((contact - pneumatic trail) - kingpin point) x (Fx, Fy, Fz) . axis,
+  x d(road)/d(rim). ac_replay ... ffb fits it to AC's final_ff: BDC/Brooklyn slide+drift corr 0.87, linear,
+  ref ~95 N m -> Vehicle::ffb_torque_ref = 95, exp 1 (grip corr 0.53: AC's road/kerb effects dominate).
+- ac_replay (BDC, 0.25 s windows, warm tyres 70 C, REPLAY_TYRE_T): bias +0.19 deg, RMS 3.05 (old model 2.7),
+  gain 0.87; insensitive to relax_len / camber / friction width / peak slip; BDC tail 0.97 (AC VERSION=1
+  tyre has no falloff). Next: compare per-wheel Fy/Mz with the CSV (fy_*, mz_*, slip_angle_*), then
+  springs/bump stops/dampers (AC-style curves), drivetrain compliance, aero; then DriftGame wiring + build.
+- Tests: 118 checks pass (cmake build dir C:\Dev\driftcore_build).
+- 2026-10-25 batch 2: AC1 shared memory leaves per-wheel mz/fx/fy/slipRatio/slipAngle at 0 (ACC-only fields),
+  so tyre curves were compared with C:\Dev\ac_re\ac_tyre_ref.py (private measuring stick): our brush shape
+  matches AC's BDC curve within ~3 %; AC's camber effect is big (-4.6 deg: +22 % / -16 % grip leaning into /
+  away) -> tyre camber_mu (lean-dependent grip, default 0.5; BDC 2.4) + camber_thrust 0.2.
+- AC-style suspension (CarSpec::Susp susp_f/r, used when bumpstop_up > 0): wheel rate from the design
+  position + progressive, droop limit bumpstop_dn, bump stop bumpstop_up or packers (packer_range from full
+  droop), stiff damped stop (stop_rate 500 kN/m, stop_damp), two-stage dampers (slow/fast + threshold m/s).
+  Design position = wheel centre on the axle line (mount.y = bumpstop_up); compression may run 8 cm past the
+  stop. BDC rests front 0.121 (AC telemetry 0.108).
+- Driveline flex (driveline_k / driveline_c, N m/rad at the wheels; 0 = rigid): engine -clutch- gearbox
+  input (gearbox_inertia) -ratio- shaft spring - diffs; ShaftTorque(). BDC 9000 / 40.
+- Aero elements (CarSpec::Wing, "wings" in JSON): AC aero.ini WING_n (area, pos (-x, y, -z), angle, CL/CD
+  vs AoA curves); lift from forward airflow (fades sideways), drag along velocity, forces at the element.
+- drift-sim/tools/add_suspension_geometry.py now also writes springs/dampers/stops/ARB and wings from AC data.
+- 2026-10-25 batch 3: owner - don't chase a perfect AC match, ACC matters more; yaw-inertia sweep showed the
+  box inertia is best (lower = worse), settings kept. DriftGame now runs DriftCore only (Chrono no longer
+  starts, F6 removed); [DriftPhysics] AirT/RoadT, [DriftWheel] FfbStrengthPct (] / [ scale the kingpin FFB,
+  saved). Physics log line adds RL tread/carcass/pressure, FL camber, column torque. Built with UBT
+  (editor closed) and run headless (-game -RenderOffscreen -NoWheel, drift.AutoThrottle): drives, stable;
+  Brooklyn Park spawn hits scenery within seconds in auto tests, so long tests run offline (scratchpad
+  drive.cpp: 90 s circle - rear tread 25 -> 148 C, 26.4 -> 33.1 psi, column torque 22-54 N m).
+- Recorder (ac_telemetry.c) now also logs pressure_*, core_t_*, camber_* and fx_*; works for ACC (same shared
+  memory; ACC fills the per-wheel force/slip fields AC1 leaves at 0). "Record ACC Telemetry.bat".
+  Next: owner's ACC recordings -> fit the tyre (Fy/Fx vs slip at load, temperatures, pressures) to ACC.
+  2026-10-25 check of the first ACC runs (honda_nsx_gt3_evo, ac=1.7 sm=1.9; Nurburgring 24h, Brands Hatch):
+  slip angles, slip ratios, suspension, pressure and core temperature are live, but wheel load, camber, fy,
+  fx and mz are ALL ZERO at speed (170 km/h). Not fittable as recorded. Likely the ACC build not writing those
+  fields, or a struct offset past the new fields. Next: dump the raw shared-memory block while driving to
+  find where load really is, before any fit. The AC1 BDC runs (2026-10-18/22) do have load.
+  RESOLVED 2026-10-25: the layout is right. pyacc (gotzl/pyacc acc_types.py SPageFilePhysics) and the Go reader
+  (alexanderzobnin/grafana-simracing-telemetry models.go) both list wheelLoad, camberRAD, tyreContactPoint,
+  mz/fx/fy; the Go reader marks WheelLoad, CamberRad, TyreTemp* as "not used by ACC". So ACC does not publish
+  load, camber or tyre forces in shared memory; the zeros are the game, not the recorder. Fit inputs for ACC:
+  slip angle/ratio, pressure, core temperature, speed, steer, throttle, yaw rate (all live). Load comes from
+  the car model (static + single-track transfer), not from the recording.
+- 2026-10-25 playable state: default map = shinamoyama (DefaultEngine.ini GameDefaultMap/EditorStartupMap).
+  Headless auto-drive on Shinamoyama: 65-80 km/h, all four tyres on road, no errors. Brooklyn Park spawn
+  stalls the car at 0 km/h (open - spawn point near scenery); drift_circuit_2 not yet driven.
+  Not yet done: a manual drift check with a pad/wheel, FFB feel check on the G920.
+- 2026-10-25 goal: owner wants to spend time driving the FH6 map. Permission (owner, 2026-10-25): personal use
+  of every game they own on their PC is OK, including FH6 map files and machine code (see memory
+  personal-use-protection-ok). Keep extractions private (never committed or shared), no online cheating.
+  Two routes: (a) telemetry-built roads from Data Out (forza_session.gd bins wheel contacts for edges, kerbs,
+  camber; forza_zone.json is the Shinamoyama example) - covers roads driven; (b) extract FH6 map data
+  (full map). Owner to choose; (a) is the quicker start.
+  DriftGame opened for owner testing 2026-10-25 (Play DriftGame.bat, default map Shinamoyama).
+- 2026-10-25 RX-7 (AC VERSION=1 tyres, same as BDC): tail 0.8 -> 0.97 fixes the extra drift rotation
+  (bias +1.69 -> +0.36 deg, RMS 2.94 -> 2.24, corr 0.96). Rule: AC VERSION=1 tyres have no sliding falloff,
+  so tail should be ~0.97 - make the importer do it. Remaining gap: drift-phase wheel force (corr -0.52
+  in drifts vs -0.94 in slides) - next to fix.
+- 2026-10-25 wheel-feel fix (drift force): ac_replay per-band table (AC final_ff vs our column torque) showed
+  AC's force grows ~T^1.5 with drift angle; our game curve was linear, too strong centre + weak drift. New
+  curve: force = (T/ref)^exp, ref 34 N m, exp 1.5 (CarSpec ffb_torque_exp, car JSON ffb_torque_ref/exp; Miata
+  and RX-7). Hand check vs AC bands: 0-5 0.039 vs 0.037; 30-45 0.104 vs 0.083; 45-60 0.189 vs 0.188; only >60
+  deg differs (AC drops, we keep rising). DefaultGame FfbStrengthPct default back to 100. Tests 118 pass.
+- 2026-10-26 wheel-angle finding (ac_replay "wheel" table, drift > 20 deg, RX-7): steer column is a fraction of
+  lock. AC force vs ours by |steer|: 0.05-0.1 AC -0.032 / ours 5.1 N m; 0.1-0.2 AC -0.142 / 13.9; 0.2-0.4
+  AC -0.119 / 9.7; 0.4-1 AC -0.100 / 7.4. Our curve was 1.3-1.8x too strong at moderate wheel. Pneumatic trail
+  ruled out (0 -> 14.0 vs 13.9 N m). Fix: kinematic FFB output x clamp(0.25 + 1.85|steer|, 0.3, 1). Drift-angle
+  replay unchanged (FFB only). Not yet driven. Rim damping was reverted (AC hands-off swings match ours).
+  Owner decision: no verbatim copying of Kunos code (Claude's line); owner wants a solid base - candidate
+  legal bases to evaluate: Chrono (BSD, already used), open GPL racers (VDrift / Speed Dreams / TORCS) for
+  private use.
+- 2026-10-26 FFB pipeline audit (owner: wheel torque must come from tyres + geometry, no artificial centring):
+  chain = brush tyre force (Fy at front, with relaxation) -> kingpin moment (pneumatic + mechanical trail via
+  kingpin axis) -> x steer_ratio (T_rim = tau x ratio: work-consistent) -> soft curve (T/ref)^exp -> road /
+  kerb / slip vibrations; damper and spring only when parked (fade out by 5-10 km/h); gyro off. No artificial
+  centring at speed. Removed the wheel-angle scale fudge (it hid the real cause). Rim damping stays off.
+  OPEN: at moderate wheel angles in drifts our force is ~1.3-1.8x AC's. AC-implied front-tyre slip (from
+  vel_x, vel_z, yaw, steer, com_from_front) is ~23 deg with the wheel straight and ~15 at 0.1-0.2 of lock; our
+  replay's front slip differs (5.7-11 deg median) - suspect steering/slip definition or window timing, not yet
+  isolated. Next: per-row comparison of front slip in replay vs AC-implied, same timestamps.
+- 2026-10-26 FIX (empirical, not yet driven): steering-angle shaping on the kinematic wheel force,
+  f *= clamp(0.25 + 1.85|steer|, 0.3, 1) (Vehicle::ffb_steer_shape, default on). Matches AC's wheel force per band
+  within 3% at 0.1-1.0 of lock (RX-7 replay); 0.05-0.1 band is 30% low. Cause NOT found: our kingpin torque falls
+  ~1.9x across wheel angle, AC's is nearly flat. Ruled out: pneumatic trail, vertical load term (removing it
+  raises torque), front suspension geometry (AC's own hardpoints, identical in Miata and RX-7), front lateral
+  grip (x0.85 breaks the full-lock band). Front mu_lat unchanged.
+- Per-car FFB scale: CarSpec ffb_torque_ref (BDC 105 after the suspension change). Replay now: bias +0.09,
+  RMS 3.09, gain 0.86 (old model 2.7 / 0.93 - still open: gain < 1 = we react less than AC).
+
+## ACC physics reconstruction (2026-10-23, private: C:\Dev\acc_recomp, see its README) - STOPPED
+- Stopped 2026-10-25: rebuilding Kunos code from the decompile is not something Claude will do; the
+  understanding feeds our own physics above. Files stay private, unused.
+- Owner wants ACC/EVO/Rally-level physics for drifting with AC cars + tracks. Full ACC recompile is not
+  practical (185k functions, mostly UE4); the Kunos physics block (0x14344f000-0x1434d0000) is 1,441 functions
+  / 120k instructions - being rebuilt as C++ in `ks/`, each function diff-tested against the original
+  machine code via `oracle/` (maps the exe at 0x140000000 and calls the function directly).
+- Done (all diff-tested vs ACC): tyre solver, tyre thermal model (bit-exact), Tyre::addGroundContact, Tyre::step.
+  Tyre::step read + noted (README) - ACC has a grip noise field over the track and per-surface sine bumps,
+  multi-ray contact in detail mode. Next: stepThermalModel wrapper + wear/graining (0x143495d00),
+  addTyreForcesV10, suspension, drivetrain, Car::step, then a model loader (ACC's car json/ini keys -> struct offsets)
+  and an AC-car -> ACC-model converter; finally plug in as a DriftCore backend (like DriftChrono).
+- Maps: ACC tracks are laser-scanned UE4 paks - candidate source for detailed road meshes/textures.
+
 ## Drift circuit generator (2026-10-18)
 `drift-sim/scripts/track/drift_circuit_generator.gd` (DriftCircuitGenerator.generate({seed, length, width, scale,
 flow, elevation})) -> TrackSpec dict (+ "corners" sheet: kind, radius, angle, drift speed sqrt(0.75 g R)).
@@ -233,3 +380,41 @@ build_track_level.py (sets the default map). drift_circuit_2 built (seed 2, 1.5 
 FH packets 324 bytes, dash block at 244. SurfaceRumble per wheel at 148-160 (0 tarmac, 0.12 rough,
 0.24 kerb). Forza world is mirrored vs Godot (mirror x). Track inference (`forza_session.gd`) bins
 wheel contacts in 1 m slices for edges/kerbs/shoulders, regresses height vs lateral for camber.
+
+### Sim batch from the AC/ACC study (2026-10-23, not yet driven by the owner)
+- AC/ACC decompile notes (private, outside git): `C:\Dev\ac_re\AC_PHYSICS_NOTES.md` (tyres, heat, suspension,
+  drivetrain, FFB chains of both games). AC old-tyre grip is DY0 + DY1*Fz/2000 N: importer, ac_to_chrono and
+  tyre_test had used Fz in kN (fixed; BDC front mu 1.23 -> 1.31).
+- FFB (DriftCore Vehicle::FfbCommon, both backends): whole force fades in 1 -> 6 km/h (ACC sendFF) and the wheel
+  driver scales FfbMinForce by it; damper 0.45 -> 0 by 10 km/h (AC); vibrations as AC's Car::pollControls -
+  kerb sawtooth (any wheel on KERB, 0.6 m), road buzz sin(30 rad/m) x |vertical g| (half of FfbRoad; the
+  load-difference kick stays), slip 0.4*(0.75 nd-slip)^2 at 19 Hz from all four tyres; optional AC "gyro"
+  ([DriftWheel] FfbGyro, default 0 like the owner's AC). DLFB packet: 28 bytes + count + 3 x (amp, hz, wave)
+  (old helpers read the first 28); ffb_helper sums sine/saw/square at 1 kHz (rebuilt with MSVC + SDL3 3.2.8 VC,
+  `C:\Dev\ffb_helper_build\build.bat`). No ABS effect yet (no ABS in DriftCore). 4 new DriftCore FFB tests (all 92 checks pass).
+- Tyre: rubber friction law in the Chrono Pac02 patch (ACC-style, Grosch/WLF): mu *= FLOOR + (1 - FLOOR)
+  exp(-(log10(vs aT / VPEAK) / WIDTH)^2), log10 aT = -TSHIFT (T - T0); .tir keys DL_FRIC_* in
+  [SCALING_COEFFICIENTS] (written by ac_to_chrono tir(): 0.6 / 1 m/s / 2 decades / 0.087 / 80 C); tread
+  temperature via ChPac02Tire::SetTreadTemperature (constant T0 until a thermal model exists). BDC: Fy(30)/peak
+  0.84, Fy(60)/peak 0.77, peak 30 vs 8 m/s 0.966; dc_maneuvers 19/25 (was 18: max lat 1.159 -> 1.105 g; MFDD 1.207
+  just over 1.20; free-rev and rim-in-the-loop drift failures pre-existing); AC replay RMS 3.34 deg, bias -0.49 ->
+  +0.39, 60-70 deg slip bin -1.42 -> +0.12. Chrono_vehicle.dll / DriftChrono.dll rebuilt and copied to Binaries.
+- Simulation roadmap (owner: build on AC/ACC architecture, simulate more, Unreal for visuals):
+  1. tread/carcass thermal model (ACC energy form: heat capacity, conductivity, airflow/wet cooling) feeding the
+     friction law's T, pressure from core T, wear; 2. carcass longitudinal flex (ACC LongitudinalFlexK/C) and camber
+     falloff past optimum; 3. driveline torsional compliance (ACC: TR-BDF2 implicit); 4. bump-stop curves with
+     damping, LUT dampers, preload springs (ACC suspension); 5. ACC telemetry recorder (shared memory like AC) for
+     ACC-vs-ours graphs; 6. rally surfaces later (AC Rally / Dirt Rally 2.0 if the owner buys them).
+- Track visuals (2026-10-23): AC tracks looked washed-out grey because kn5 ksDiffuse (a light multiplier in AC's
+  shaders: txDiffuse * (ksAmbient*ambient + ksDiffuse*sun*N.L)) was exported as the glTF base colour (0.2 sRGB ->
+  0.033 linear). build_track_level.py fix_ac_materials() sets BaseColorFactor to white on textured materials for
+  keep_materials tracks (also `--fix-materials <id>`); Brooklyn Park fixed in place (backup in C:\Dev\ac_re).
+  Exporter now fixes it at the source (UnrealCarExporter.texture_is_colour for AC tracks) and exports AC normal
+  maps (kn5_loader meta "ac_normal" -> _normal_plain: DXT5nm or RGB detected from the pixels, green flipped
+  DirectX -> glTF, <= 1024 px). Brooklyn Park re-exported + rebuilt (59 materials with normals). Still missing:
+  4 multimap detail layers (txMaps/txDetail - glTF has no second tiling texture; needs an Unreal-side material),
+  ksTree, grainy alpha-tested foliage edges, flat lighting. Godot 4.4.1 at C:\Dev	ools\godot_4.4.1 (checksum
+  verified); Drift Lab tests 363/364 (the one failure is the owner's saved forza_zone2 track overlapping itself).
+  Unreal level builds need the full editor: UnrealEditor.exe -RenderOffscreen -ExecCmds="py <wrapper>,QUIT_EDITOR"
+  (the -run=pythonscript commandlet crashes in EditorFramework when building levels).
+  `C:\Dev\ac_re\kn5_materials.py` lists a kn5's shaders/props/samplers.

@@ -1,5 +1,5 @@
 diff --git a/src/chrono_vehicle/wheeled_vehicle/tire/ChPac02Tire.cpp b/src/chrono_vehicle/wheeled_vehicle/tire/ChPac02Tire.cpp
-index 214c655..24ff18f 100644
+index 214c655..77ac383 100644
 --- a/src/chrono_vehicle/wheeled_vehicle/tire/ChPac02Tire.cpp
 +++ b/src/chrono_vehicle/wheeled_vehicle/tire/ChPac02Tire.cpp
 @@ -51,7 +51,7 @@ namespace vehicle {
@@ -11,7 +11,29 @@ index 214c655..24ff18f 100644
        m_mu0(0.8),
        m_measured_side(LEFT),
        m_allow_mirroring(true),
-@@ -163,7 +163,7 @@ void ChPac02Tire::CalcFxyMz(double& Fx, double& Fy, double& Mz, double kappa, do
+@@ -144,6 +144,15 @@ void ChPac02Tire::CombinedCoulombForces(double& fx, double& fy, double fz) {
+ }
+ 
+ void ChPac02Tire::CalcFxyMz(double& Fx, double& Fy, double& Mz, double kappa, double alpha, double Fz, double gamma) {
++    // DriftLab: rubber friction vs sliding speed and tread temperature (DL_FRIC_*, see the header).
++    double fric_w = 1.0;
++    if (m_par.DL_FRIC_FLOOR < 1.0) {
++        const double vs = std::max(std::hypot(m_states.vsx, m_states.vsy), 1e-3);
++        const double x = (std::log10(vs / m_par.DL_FRIC_VPEAK) -
++                          m_par.DL_FRIC_TSHIFT * (m_states.tread_temp - m_par.DL_FRIC_T0)) /
++                         m_par.DL_FRIC_WIDTH;
++        fric_w = m_par.DL_FRIC_FLOOR + (1.0 - m_par.DL_FRIC_FLOOR) * std::exp(-x * x);
++    }
+     // steady state calculation
+     double Fx0 = 0;  // longitudinal steady state force
+     double Cx = m_par.PCX1 * m_par.LCX;
+@@ -158,12 +167,13 @@ void ChPac02Tire::CalcFxyMz(double& Fx, double& Fy, double& Mz, double kappa, do
+     double mu_x = std::abs(m_states.mu_scale * (m_par.PDX1 + m_par.PDX2 * m_states.dfz0) *
+                            (1.0 + m_par.PPX3 * m_states.dpi + m_par.PPX4 * std::pow(m_states.dpi, 2)) *
+                            (1.0 - m_par.PDX3 * std::pow(gamma_x, 2)) * m_par.LMUX);
++    mu_x *= fric_w;
+     double Dx = mu_x * Fz;
+     double Kx = Fz * (m_par.PKX1 + m_par.PKX2 * m_states.dfz0) * std::exp(m_par.PKX3 * m_states.dfz0) *
                  (1.0 + m_par.PPX1 * m_states.dpi + m_par.PPX2 * std::pow(m_states.dpi, 2)) * m_par.LKX;
      double Bx = Kx / (Cx * Dx + 0.1);
      double X1 = Bx * kappa_x;
@@ -20,7 +42,11 @@ index 214c655..24ff18f 100644
      // Fx0 = Dx * sin(Cx * atan(Bx * kappa_x - Ex * (Bx * kappa_x - atan(Bx * kappa_x)))) + Svx;
      Fx0 = Dx * std::sin(Cx * std::atan(X1 - Ex * (X1 - std::atan(X1)))) + Svx;
  
-@@ -190,10 +190,22 @@ void ChPac02Tire::CalcFxyMz(double& Fx, double& Fy, double& Mz, double kappa, do
+@@ -187,13 +197,26 @@ void ChPac02Tire::CalcFxyMz(double& Fx, double& Fy, double& Mz, double kappa, do
+     double mu_y = std::abs(m_states.mu_scale * (m_par.PDY1 + m_par.PDY2 * m_states.dfz0) *
+                            (1.0 + m_par.PPY3 * m_states.dpi + m_par.PPY4 * std::pow(m_states.dpi, 2)) *
+                            (1.0 + m_par.PDY3 * std::pow(gamma_y, 2)) * m_par.LMUY);
++    mu_y *= fric_w;
      double Dy = mu_y * Fz;
      double By = Ky / (Cy * Dy + 0.1);
      double Y1 = By * alpha_y;
@@ -44,7 +70,7 @@ index 214c655..24ff18f 100644
      // not Pacejka: grip saturation longitudinal ------------------------
      m_states.grip_sat_x = std::abs((Fx0 - Svx) / Fz) / std::abs(Dx / Fz);
      ChClampValue(m_states.grip_sat_x, 0.0, 1.0);
-@@ -257,10 +269,14 @@ void ChPac02Tire::CalcFxyMz(double& Fx, double& Fy, double& Mz, double kappa, do
+@@ -257,10 +280,14 @@ void ChPac02Tire::CalcFxyMz(double& Fx, double& Fy, double& Mz, double kappa, do
                  // combining without rsp. Pacejka coefficients, ADAMs
                  double kappa_c = kappa + Shx + Svx / Kx;
                  double alpha_c = alpha + Shy + Svy / Ky;
@@ -63,7 +89,37 @@ index 214c655..24ff18f 100644
                  double mu_x_max = Dx / Fz;
                  double mu_y_max = Dy / Fz;
                  double mu_x_c = 1.0 / hypot(1.0 / mu_x_act, std::tan(beta) / mu_y_max);
-@@ -1809,6 +1825,14 @@ void ChPac02Tire::Synchronize(double time, const ChTerrain& terrain) {
+@@ -891,6 +918,21 @@ void ChPac02Tire::LoadSectionScaling(FILE* fp) {
+         if (skey.compare("LMUY") == 0) {
+             m_par.LMUY = stod(sval);
+         }
++        if (skey.compare("DL_FRIC_FLOOR") == 0) {
++            m_par.DL_FRIC_FLOOR = stod(sval);
++        }
++        if (skey.compare("DL_FRIC_VPEAK") == 0) {
++            m_par.DL_FRIC_VPEAK = stod(sval);
++        }
++        if (skey.compare("DL_FRIC_WIDTH") == 0) {
++            m_par.DL_FRIC_WIDTH = stod(sval);
++        }
++        if (skey.compare("DL_FRIC_TSHIFT") == 0) {
++            m_par.DL_FRIC_TSHIFT = stod(sval);
++        }
++        if (skey.compare("DL_FRIC_T0") == 0) {
++            m_par.DL_FRIC_T0 = stod(sval);
++        }
+         if (skey.compare("LEY") == 0) {
+             m_par.LEY = stod(sval);
+         }
+@@ -1750,6 +1792,7 @@ void ChPac02Tire::Initialize(std::shared_ptr<ChWheel> wheel) {
+     m_states.vsy = 0;
+     m_states.omega = 0;
+     m_states.disc_normal = ChVector3d(0, 0, 0);
++    m_states.tread_temp = m_par.DL_FRIC_T0;
+ }
+ 
+ void ChPac02Tire::Synchronize(double time, const ChTerrain& terrain) {
+@@ -1809,6 +1852,14 @@ void ChPac02Tire::Synchronize(double time, const ChTerrain& terrain) {
          ChClampValue(m_states.kappa, -1.0, 1.0);
          // Ensure that alpha stays between -pi()/2 & pi()/2 (a little less to prevent tan from going to infinity)
          ChClampValue(m_states.alpha, -CH_PI_2 + 0.01, CH_PI_2 - 0.01);
@@ -78,7 +134,7 @@ index 214c655..24ff18f 100644
          // Clamp |gamma| to specified value: Limit due to tire testing, avoids erratic extrapolation. m_gamma_limit is
          // in rad too.
          ChClampValue(m_states.gamma, -m_gamma_limit, m_gamma_limit);
-@@ -1831,6 +1855,10 @@ void ChPac02Tire::Synchronize(double time, const ChTerrain& terrain) {
+@@ -1831,6 +1882,10 @@ void ChPac02Tire::Synchronize(double time, const ChTerrain& terrain) {
          m_states.dpi = 1;
          m_states.brx = 0;
          m_states.bry = 0;
@@ -89,7 +145,7 @@ index 214c655..24ff18f 100644
          m_states.disc_normal = ChVector3d(0, 0, 0);
      }
  }
-@@ -1860,6 +1888,28 @@ void ChPac02Tire::Advance(double step) {
+@@ -1860,6 +1915,28 @@ void ChPac02Tire::Advance(double step) {
      double gamma = m_states.gamma;
      double frblend = ChFunctionSineStep::Eval(std::abs(m_data.vel.x()), m_frblend_begin, 0.0, m_frblend_end, 1.0);
  
@@ -119,10 +175,21 @@ index 214c655..24ff18f 100644
          case 0:
              // vertical spring & damper mode
 diff --git a/src/chrono_vehicle/wheeled_vehicle/tire/ChPac02Tire.h b/src/chrono_vehicle/wheeled_vehicle/tire/ChPac02Tire.h
-index 2bb4c5b..0900e4f 100644
+index 2bb4c5b..0c6fe6e 100644
 --- a/src/chrono_vehicle/wheeled_vehicle/tire/ChPac02Tire.h
 +++ b/src/chrono_vehicle/wheeled_vehicle/tire/ChPac02Tire.h
-@@ -60,7 +60,7 @@ class CH_VEHICLE_API ChPac02Tire : public ChForceElementTire {
+@@ -52,6 +52,10 @@ class CH_VEHICLE_API ChPac02Tire : public ChForceElementTire {
+   public:
+     ChPac02Tire(const std::string& name);
+ 
++    /// DriftLab: tread temperature used by the rubber friction law (DL_FRIC_*), deg C.
++    void SetTreadTemperature(double t) { m_states.tread_temp = t; }
++    double GetTreadTemperature() const { return m_states.tread_temp; }
++
+     virtual ~ChPac02Tire() {}
+ 
+     /// Get the name of the vehicle subsystem template.
+@@ -60,7 +64,7 @@ class CH_VEHICLE_API ChPac02Tire : public ChForceElementTire {
      /// Get the tire radius.
      virtual double GetRadius() const override { return m_states.R_eff; }
  
@@ -131,7 +198,30 @@ index 2bb4c5b..0900e4f 100644
      void SetGammaLimit(double gamma_limit) { m_gamma_limit = CH_DEG_TO_RAD * gamma_limit; }
  
      /// Get the width of the tire.
-@@ -403,6 +403,10 @@ class CH_VEHICLE_API ChPac02Tire : public ChForceElementTire {
+@@ -200,6 +204,14 @@ class CH_VEHICLE_API ChPac02Tire : public ChForceElementTire {
+         double LGAX = 1;   // Scale factor of camber for Fx
+         double LCY = 1;    // Scale factor of Fy shape factor
+         double LMUY = 1;   // Scale factor of Fy peak friction coefficient
++        // DriftLab: rubber friction vs sliding speed and tread temperature (as ACC's tyre; Grosch 1963 master
++        // curve, WLF shift): mu *= FLOOR + (1 - FLOOR) * exp(-(log10(vs * aT / VPEAK) / WIDTH)^2) with
++        // log10(aT) = -TSHIFT * (T - T0), vs = |sliding velocity|. FLOOR = 1 (default) switches it off.
++        double DL_FRIC_FLOOR = 1;
++        double DL_FRIC_VPEAK = 1;       // sliding speed of peak friction at T0 [m/s]
++        double DL_FRIC_WIDTH = 2;       // half-width, decades of sliding speed
++        double DL_FRIC_TSHIFT = 0.087;  // decades per deg C (WLF near the reference temperature)
++        double DL_FRIC_T0 = 80;         // reference tread temperature [deg C]
+         double LEY = 1;    // Scale factor of Fy curvature factor
+         double LKY = 1;    // Scale factor of Fy cornering stiffness
+         double LHY = 1;    // Scale factor of Fy horizontal shift
+@@ -388,6 +400,7 @@ class CH_VEHICLE_API ChPac02Tire : public ChForceElementTire {
+     struct TireStates {
+         double mu_scale;         // scaling factor for tire patch forces
+         double mu_road;          // actual road friction coefficient
++        double tread_temp;       // DriftLab: tread temperature for the friction law [deg C]
+         double grip_sat_x;       // tire grip saturation
+         double grip_sat_y;       // tire grip saturation
+         double kappa;            // slip ratio [-1:+1]
+@@ -403,6 +416,10 @@ class CH_VEHICLE_API ChPac02Tire : public ChForceElementTire {
          double Pi0_prime;        // scaled inflation pressure
          double dpi;              // normalized inflation pressure
          double brx{0};           // bristle deformation x

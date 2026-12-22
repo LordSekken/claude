@@ -47,6 +47,7 @@ void FDriftWheelMapping::Load()
 	GConfig->GetFloat(S, TEXT("FfbRoad"), FfbRoad, GGameIni);
 	GConfig->GetFloat(S, TEXT("FfbKerb"), FfbKerb, GGameIni);
 	GConfig->GetFloat(S, TEXT("FfbSlip"), FfbSlip, GGameIni);
+	GConfig->GetFloat(S, TEXT("FfbGyro"), FfbGyro, GGameIni);
 	GConfig->GetBool(S, TEXT("FfbInvert"), bFfbInvert, GGameIni);
 	GConfig->GetBool(S, TEXT("Trace"), bTrace, GGameIni);
 }
@@ -143,27 +144,47 @@ void FDriftWheel::Poll()
 	}
 }
 
-void FDriftWheel::SendForce(float Force, float Damper, float Spring, float VibAmp, float VibHz)
+void FDriftWheel::SendForce(float Force, float Damper, float Spring, const FDriftVib* Vibs, int32 NumVibs, float MinScale)
 {
 	if (!Tx)
 	{
 		return;
 	}
-	// "DLFB" force(-1..1, +right) damper spring gain vib_amp vib_hz (the helper smooths the force and
-	// synthesises the vibration at 1 kHz)
-	uint8 Buf[28];
+	// "DLFB" force(-1..1, +right) damper spring gain vib_amp vib_hz [count, count x (amp hz wave)]: the
+	// helper smooths the force and synthesises the vibrations at 1 kHz. vib_amp/vib_hz carry the strongest
+	// one for an older helper that only reads the first 28 bytes.
+	constexpr int32 MaxVibs = 4;
+	uint8 Buf[32 + MaxVibs * 12];
 	FMemory::Memcpy(Buf, "DLFB", 4);
 	// Deadzone compensation: |f| -> m + (1 - m) |f|, ramped in over the first 2 % so it can't chatter on centre.
 	{
-		const float M = FMath::Clamp(Map.FfbMinForce, 0.f, 0.3f), A = FMath::Abs(Force);
+		const float M = FMath::Clamp(Map.FfbMinForce, 0.f, 0.3f) * FMath::Clamp(MinScale, 0.f, 1.f), A = FMath::Abs(Force);
 		const float Lifted = A < 0.02f ? A * (M + (1.f - M) * 0.02f) / 0.02f : M + (1.f - M) * A;
 		Force = FMath::Sign(Force) * FMath::Min(Lifted, 1.f);
 	}
+	NumVibs = Vibs ? FMath::Clamp(NumVibs, 0, MaxVibs) : 0;
+	float StrongAmp = 0.f, StrongHz = 0.f;
+	for (int32 I = 0; I < NumVibs; ++I)
+	{
+		if (Vibs[I].Amp > StrongAmp)
+		{
+			StrongAmp = Vibs[I].Amp;
+			StrongHz = Vibs[I].Hz;
+		}
+	}
 	const float Vals[6] = {FMath::Clamp(Map.bFfbInvert ? -Force : Force, -1.f, 1.f), FMath::Clamp(Damper, 0.f, 1.f), FMath::Clamp(Spring, 0.f, 1.f), Map.FfbGain,
-		FMath::Clamp(VibAmp, 0.f, 0.5f), FMath::Clamp(VibHz, 0.f, 200.f)};
+		FMath::Clamp(StrongAmp, 0.f, 0.5f), FMath::Clamp(StrongHz, 0.f, 200.f)};
 	FMemory::Memcpy(Buf + 4, Vals, sizeof(Vals));
+	const int32 Count = NumVibs;
+	FMemory::Memcpy(Buf + 28, &Count, 4);
+	for (int32 I = 0; I < NumVibs; ++I)
+	{
+		const float V[2] = {FMath::Clamp(Vibs[I].Amp, 0.f, 0.5f), FMath::Clamp(Vibs[I].Hz, 0.f, 200.f)};
+		FMemory::Memcpy(Buf + 32 + I * 12, V, 8);
+		FMemory::Memcpy(Buf + 40 + I * 12, &Vibs[I].Wave, 4);
+	}
 	int32 Sent = 0;
-	Tx->SendTo(Buf, sizeof(Buf), Sent, *HelperAddr());
+	Tx->SendTo(Buf, 32 + NumVibs * 12, Sent, *HelperAddr());
 }
 
 void FDriftWheel::RunTest()

@@ -15,6 +15,10 @@ extends RefCounted
 
 const WHEELS := AcCarModel.WHEELS  # LF, RF, LR, RR = DriftCore wheel order
 static var max_tex := 4096   # tracks export smaller (many more textures)
+static var max_normal_tex := 1024
+## Tracks: in AC the texture IS the surface colour - ksDiffuse (the loader's albedo_color) only scales the
+## sunlight in AC's shaders, and exported as a glTF base colour it made every surface ~3 % as bright.
+static var texture_is_colour := false
 
 
 static func export_car(car_dir: String, project_dir: String, skin := "", base_build := "miata_na_bp_turbo") -> Dictionary:
@@ -195,8 +199,63 @@ static func _gltf_material(mat: Material, tex_cache: Dictionary) -> Material:
 			m.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA_SCISSOR
 			m.alpha_scissor_threshold = 0.5
 			m.cull_mode = BaseMaterial3D.CULL_DISABLED
+	if texture_is_colour and m.albedo_texture:
+		m.albedo_color = Color(1, 1, 1, m.albedo_color.a)
+	if mat and mat.has_meta("ac_normal"):
+		var nt := _normal_plain(mat.get_meta("ac_normal"), tex_cache)
+		if nt:
+			m.normal_enabled = true
+			m.normal_texture = nt
 	m.resource_name = mat.resource_name if mat else ""
 	return m
+
+
+## AC normal map -> standard glTF one (tangent space, OpenGL: +Y up). AC ships plain RGB ones and DXT5nm
+## ones (X in alpha, Y in green, red/blue filler); the layout is detected from the pixels. AC is a DirectX
+## renderer, so green is flipped for glTF.
+static func _normal_plain(tex: Variant, cache: Dictionary) -> Texture2D:
+	if not (tex is Texture2D):
+		return null
+	var key := "n_%d" % (tex as Texture2D).get_instance_id()
+	if cache.has(key):
+		return cache[key]
+	var img := (tex as Texture2D).get_image()
+	var out: Texture2D = null
+	if img:
+		img = img.duplicate()
+		if img.is_compressed():
+			img.decompress()
+		img.clear_mipmaps()
+		img.convert(Image.FORMAT_RGBA8)
+		if img.get_width() > max_normal_tex or img.get_height() > max_normal_tex:
+			var k := float(max_normal_tex) / maxf(img.get_width(), img.get_height())
+			img.resize(maxi(1, int(img.get_width() * k)), maxi(1, int(img.get_height() * k)), Image.INTERPOLATE_LANCZOS)
+		var data := img.get_data()
+		var n := data.size() / 4
+		# DXT5nm: red barely varies (filler) while alpha carries X.
+		var step := maxi(1, n / 4096)
+		var r_min := 255
+		var r_max := 0
+		var a_min := 255
+		var a_max := 0
+		for i in range(0, n, step):
+			r_min = mini(r_min, data[i * 4])
+			r_max = maxi(r_max, data[i * 4])
+			a_min = mini(a_min, data[i * 4 + 3])
+			a_max = maxi(a_max, data[i * 4 + 3])
+		var swizzled := (r_max - r_min) < 24 and (a_max - a_min) > 48
+		for i in n:
+			var o := i * 4
+			var x := (float(data[o + 3]) if swizzled else float(data[o])) / 127.5 - 1.0
+			var y := -(float(data[o + 1]) / 127.5 - 1.0)
+			var z := sqrt(maxf(0.0, 1.0 - x * x - y * y))
+			data[o] = clampi(int((x * 0.5 + 0.5) * 255.0 + 0.5), 0, 255)
+			data[o + 1] = clampi(int((y * 0.5 + 0.5) * 255.0 + 0.5), 0, 255)
+			data[o + 2] = clampi(int((z * 0.5 + 0.5) * 255.0 + 0.5), 0, 255)
+			data[o + 3] = 255
+		out = ImageTexture.create_from_image(Image.create_from_data(img.get_width(), img.get_height(), false, Image.FORMAT_RGBA8, data))
+	cache[key] = out
+	return out
 
 
 static func _plain(tex: Variant, cache: Dictionary) -> Texture2D:

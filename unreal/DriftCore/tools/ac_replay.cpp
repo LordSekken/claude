@@ -6,6 +6,7 @@
 //   ac_replay <car spec json> <ac csv> [window_s=0.5] [steer_ratio=8.5]
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstdio>
 #include <fstream>
 #include <map>
@@ -77,6 +78,9 @@ int main(int argc, char** argv) {
 	const std::vector<Row> rows = LoadCsv(argv[2]);
 	const double window = argc > 3 ? std::atof(argv[3]) : 0.5;
 	const double ratio = argc > 4 ? std::atof(argv[4]) : 8.5;
+	const bool ffb = argc > 5 && std::string(argv[5]) == "ffb";
+	struct FfbPair { double t, ff, drift, steer, fslip; };
+	std::vector<FfbPair> ffb_pairs;
 	// Real time between rows: recorder versions before real timestamps wrote
 	// t = row / 100, but AC only refreshes its shared memory at the frame rate
 	// (~64 Hz on the owner's PC) - estimate it from distance travelled / speed.
@@ -105,10 +109,21 @@ int main(int argc, char** argv) {
 	FlatWorld w;
 	Vehicle base(spec);
 	base.Reset(Vec3(0, 0.6, 0), Mat3::Identity());
-	for (int i = 0; i < 480 * 2; ++i) base.Step(1.0 / 480.0, w);   // settle on its springs
+	for (int i = 0; i < 480 * 2; ++i) {
+		base.Step(1.0 / 480.0, w);   // settle on its springs
+		if (std::getenv("REPLAY_SETTLE_TRACE") && i % 24 == 0)
+			std::printf("t %.2f y %.3f up %.3f comp f %.3f r %.3f fz f %.0f r %.0f vy %.2f\n", i / 480.0, base.Origin().y, base.Up().y,
+				base.Wheel(0).compression, base.Wheel(2).compression, base.Wheel(0).fz, base.Wheel(2).fz, base.Velocity().y);
+	}
+	base.ResetTires(std::getenv("REPLAY_TYRE_T") ? std::atof(std::getenv("REPLAY_TYRE_T")) : 70.0);   // mid-session, warm
+	std::printf("camber fl %.2f fr %.2f rl %.2f rr %.2f deg, incl fl %.3f\n", base.Wheel(0).camber * 57.3, base.Wheel(1).camber * 57.3, base.Wheel(2).camber * 57.3, base.Wheel(3).camber * 57.3, base.Wheel(0).ts.incl);
+	std::printf("settled: origin y %.3f up %.3f, compression f %.3f r %.3f (travel %.3f %.3f), fz f %.0f r %.0f, contact %d%d%d%d\n",
+		base.Origin().y, base.Up().y, base.Wheel(0).compression, base.Wheel(2).compression, base.Wheel(0).travel, base.Wheel(2).travel,
+		base.Wheel(0).fz, base.Wheel(2).fz, base.Wheel(0).contact, base.Wheel(1).contact, base.Wheel(2).contact, base.Wheel(3).contact);
 
 	struct Bin { double n = 0, err_drift = 0, err_drift2 = 0, err_yaw = 0, err_speed = 0; };
 	std::map<int, Bin> bins;   // by |AC drift| band
+	double unw_n = 0, unw_ours = 0, unw_ac = 0;   // unwind windows: drift change over the window (deg)
 	int windows = 0;
 	double base2 = 0, sxy = 0, sxx = 0, syy = 0;
 	for (size_t i = 0; i + n < rows.size(); i += n) {
@@ -160,6 +175,15 @@ int main(int argc, char** argv) {
 		bin.err_yaw += (our_yaw - b["yaw_rate"]) * (b["yaw_rate"] >= 0 ? 1.0 : -1.0);
 		bin.err_speed += v.Speed() * 3.6 - b["speed_kmh"];
 		{ const double dp = our_drift - ac0, da = ac1 - ac0; base2 += da * da; sxy += dp * da; sxx += dp * dp; syy += da * da; }
+		if (ffb) ffb_pairs.push_back({v.SteerTorque(), b["final_ff"], std::fabs(ac1), a["steer"], v.Wheel(0).slip_angle * 57.29578});
+		if (std::getenv("FRONT_DEBUG") && std::fabs(ac0) > 25 && std::fabs(a["steer"]) < 0.05 && std::fabs(b["steer"]) < 0.05 && unw_n < 1e9) { static int k = 0; if (k++ < 3) std::printf("dbg drift %.1f ours front v_lat %.2f v_long %.2f slip %.1f deg wheel steer %.2f deg yaw %.2f\n", v.DriftAngleDeg(), v.Wheel(0).v_lat, v.Wheel(0).v_long, v.Wheel(0).slip_angle * 57.29578, v.Wheel(0).steer * 57.29578, v.AngularVelocity().y); }
+		// Unwind: steering comes back to (about) centre while the car is still sideways. How fast the car
+		// straightens, ours vs AC, in the same windows.
+		if (std::fabs(ac0) > 5.0 && std::fabs(b["steer"]) < 0.5 * std::fabs(a["steer"]) && std::fabs(a["steer"]) > 0.05) {
+			unw_n += 1;
+			unw_ours += (our_drift - ac0) * sgn;
+			unw_ac += (ac1 - ac0) * sgn;
+		}
 		++windows;
 	}
 	std::printf("%d windows of %.2f s\n|AC drift|  n     drift error (+ = we rotate more)  RMS     yaw error (+ = faster)   speed error km/h\n", windows, window);
@@ -170,7 +194,54 @@ int main(int argc, char** argv) {
 		tn += bin.n; td += bin.err_drift; td2 += bin.err_drift2;
 	}
 	std::printf("ALL      %5.0f   %+6.2f deg                        %5.2f\n", tn, td / tn, std::sqrt(td2 / tn));
+	if (unw_n > 0) std::printf("UNWIND  n %4.0f  drift change per window: ours %+6.2f deg, AC %+6.2f deg (ratio %.2f)\n", unw_n, unw_ours / unw_n, unw_ac / unw_n, unw_ours / (unw_ac != 0 ? unw_ac : 1));
 	std::printf("baseline (assume no change) RMS %.2f | corr(our change, AC change) %.2f | our change / AC change %.2f\n",
 		std::sqrt(base2 / windows), sxy / std::sqrt(sxx * syy), sxy / syy);
+	if (ffb) {
+		// AC's final_ff against our kingpin column torque: scale through the origin and a power-law exponent.
+		auto fit = [&](const char* name, double lo, double hi) {
+			double stf = 0, stt = 0, sff = 0, n = 0, lx = 0, ly = 0, lxx = 0, lxy = 0, ln = 0;
+			for (const FfbPair& p : ffb_pairs) {
+				if (p.drift < lo || p.drift >= hi) continue;
+				stf += p.t * p.ff; stt += p.t * p.t; sff += p.ff * p.ff; ++n;
+				if (std::fabs(p.t) > 2.0 && std::fabs(p.ff) > 0.03 && p.t * p.ff > 0) {
+					const double x = std::log(std::fabs(p.t)), y = std::log(std::fabs(p.ff));
+					lx += x; ly += y; lxx += x * x; lxy += x * y; ++ln;
+				}
+			}
+			if (n < 10) return;
+			const double k = stf / stt;
+			const double ex = ln > 10 ? (ln * lxy - lx * ly) / (ln * lxx - lx * lx) : 0.0;
+			const double ref = ex > 0 ? std::exp(-(ly - ex * lx) / ln / ex) : 0.0;
+			std::printf("FFB %-6s n %5.0f  corr %+.2f  linear ref %6.1f N m (ff = T / ref)  power fit: exp %.2f ref %.1f N m\n", name, n,
+				stf / std::sqrt(stt * sff), k != 0 ? 1.0 / k : 0.0, ex, ref);
+		};
+		fit("grip", 0, 5);
+		fit("slide", 5, 20);
+		fit("drift", 20, 90);
+		fit("all", 0, 90);
+		// By wheel angle, drifting (> 20 deg): AC final_ff vs our column torque.
+		const double wedges[] = {0, 0.05, 0.1, 0.2, 0.4, 1.01};   // steer column is a fraction of full lock
+		std::printf("wheel    n    AC ff   ours N m  ours front slip (deg, median)  (drift > 20 deg)\n");
+		for (int b = 0; b + 1 < 6; ++b) {
+			double sf = 0, st = 0; int n = 0; std::vector<double> sl;
+			for (const FfbPair& p : ffb_pairs) {
+				if (p.drift < 20.0 || std::fabs(p.steer) < wedges[b] || std::fabs(p.steer) >= wedges[b + 1]) continue;
+				sf += p.ff; st += p.t; ++n; sl.push_back(std::fabs(p.fslip));
+			}
+			if (n) { std::sort(sl.begin(), sl.end()); std::printf("%3.2f-%-4.2f %5d  %+6.3f  %+7.1f  %6.1f\n", wedges[b], wedges[b + 1], n, sf / n, st / n, sl[sl.size() / 2]); }
+		}
+		// Per drift-angle band: AC's final_ff and our kingpin column torque (N m), same windows.
+		const double edges[] = {0, 5, 10, 20, 30, 45, 60, 90};
+		std::printf("band     n    AC ff   ours N m\n");
+		for (int b = 0; b + 1 < 8; ++b) {
+			double sf = 0, st = 0; int n = 0;
+			for (const FfbPair& p : ffb_pairs) {
+				if (p.drift < edges[b] || p.drift >= edges[b + 1]) continue;
+				sf += p.ff; st += p.t; ++n;
+			}
+			if (n) std::printf("%2.0f-%-3.0f %5d  %+6.3f  %+7.1f\n", edges[b], edges[b + 1], n, sf / n, st / n);
+		}
+	}
 	return 0;
 }

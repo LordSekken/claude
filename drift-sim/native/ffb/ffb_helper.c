@@ -484,6 +484,12 @@ int main(int argc, char **argv) {
 	if (!fx_const) open_input();
 	Uint64 last_scan = SDL_GetTicks();
 	float force = 0, damper = 0, spring = 0, gain = 1, vib_amp = 0, vib_hz = 0;
+	/* Up to 4 vibrations (DLFB >= 32 bytes: count + count x (amp, hz, wave)), summed like AC's
+	 * DICarControl::setVibrations: wave 0 sine, 1 sawtooth, 2 square. */
+	enum { MAX_VIBS = 4 };
+	int vib_count = 0;
+	float vibs_amp[MAX_VIBS] = {0}, vibs_hz[MAX_VIBS] = {0}, vibs_phase[MAX_VIBS] = {0};
+	int vibs_wave[MAX_VIBS] = {0};
 	/* irFFB-style delivery: the game sends one force per frame (60-200 Hz); stepping a gear-driven
 	 * wheel at that rate feels grainy. Run at 1 kHz, smooth the force with a 4 ms reconstruction
 	 * filter and synthesise vibrations (kerb, tyre slip) here, where they don't alias. */
@@ -515,6 +521,20 @@ int main(int argc, char **argv) {
 					memcpy(&vib_hz, buf + 24, 4);
 				} else {
 					vib_amp = vib_hz = 0;
+				}
+				vib_count = 0;
+				if (n >= 32) {
+					int c = 0;
+					memcpy(&c, buf + 28, 4);
+					if (c < 0) c = 0;
+					if (c > MAX_VIBS) c = MAX_VIBS;
+					if (n < 32 + c * 12) c = (n - 32) / 12;
+					for (int k = 0; k < c; k++) {
+						memcpy(&vibs_amp[k], buf + 32 + k * 12, 4);
+						memcpy(&vibs_hz[k], buf + 36 + k * 12, 4);
+						memcpy(&vibs_wave[k], buf + 40 + k * 12, 4);
+					}
+					vib_count = c;
 				}
 			} else if (memcmp(buf, "DLQT", 4) == 0) {
 				running = 0;
@@ -555,7 +575,23 @@ int main(int argc, char **argv) {
 			last_tick_ns = tick_ns;
 			smooth += (f - smooth) * (1.0f - SDL_expf(-dt / 0.004f));
 			f = smooth;
-			if (now - last_force <= 250 && vib_amp > 0.0f && vib_hz > 0.0f) {
+			if (now - last_force <= 250 && vib_count > 0) {
+				float v = 0.0f;
+				for (int k = 0; k < vib_count; k++) {
+					if (vibs_amp[k] <= 0.0f || vibs_hz[k] <= 0.0f) continue;
+					vibs_phase[k] += vibs_hz[k] * dt;   /* cycles */
+					vibs_phase[k] -= SDL_floorf(vibs_phase[k]);
+					const float p = vibs_phase[k];
+					float w;
+					if (vibs_wave[k] == 1) w = 2.0f * p - 1.0f;            /* sawtooth */
+					else if (vibs_wave[k] == 2) w = p < 0.5f ? 1.0f : -1.0f; /* square */
+					else w = SDL_sinf(6.2831853f * p);
+					v += vibs_amp[k] * w;
+				}
+				if (v > 1.0f) v = 1.0f;
+				if (v < -1.0f) v = -1.0f;
+				f += v * gain;
+			} else if (now - last_force <= 250 && vib_amp > 0.0f && vib_hz > 0.0f) {
 				vib_phase += 6.2831853f * vib_hz * dt;
 				if (vib_phase > 6.2831853f) vib_phase -= 6.2831853f;
 				f += vib_amp * gain * SDL_sinf(vib_phase);

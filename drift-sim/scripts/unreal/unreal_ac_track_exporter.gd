@@ -47,6 +47,7 @@ static func export_track(kn5_path: String, out_dir: String, track_name := "") ->
 			(cells[c] as Array).append(mi)
 
 	UnrealCarExporter.max_tex = 2048
+	UnrealCarExporter.texture_is_colour = true
 	var tex_cache := {}
 	var out := Node3D.new()
 	out.name = id
@@ -65,6 +66,7 @@ static func export_track(kn5_path: String, out_dir: String, track_name := "") ->
 			vis += 1
 			out.add_child(_mi("VIS_%d" % vis, mesh))
 	UnrealCarExporter.max_tex = 4096
+	UnrealCarExporter.texture_is_colour = false
 	counts["VIS"] = vis
 
 	# Spawn at the pit (the start grid if there is no pit box).

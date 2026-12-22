@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "drift/Json.h"
+#include "drift/Suspension.h"
 #include "drift/Tire.h"
 
 namespace drift {
@@ -31,7 +32,20 @@ struct CarSpec {
 	double bump_r = 2500.0, rebound_r = 4000.0;
 	double arb_f = 20000.0, arb_r = 10000.0;          // N/m
 	double travel = 0.20;
+	// AC-style suspension (used when bumpstop_up > 0): travel is measured from the design position (bump +);
+	// spring = wheel rate from design (+ progressive), droop limit bumpstop_dn below it, bump stop bumpstop_up
+	// (or the packers, packer_range from full droop) above it - a stiff damped stop. Dampers are two-stage.
+	struct Susp {
+		double prog = 0.0;            // N/m^2: F = k x + prog x |x|
+		double bumpstop_up = 0.0, bumpstop_dn = 0.0, packer_range = 0.0;
+		double stop_rate = 500000.0, stop_damp = 3000.0;
+		double bump_fast = 0.0, rebound_fast = 0.0, bump_thr = 0.1, rebound_thr = 0.1;   // m/s
+	} susp_f, susp_r;
 	TireParams tire_f, tire_r;
+	SuspGeom geom_f, geom_r;           // hardpoints (AC suspensions.ini); invalid = simple vertical travel
+	double rim_lock_deg = 450.0;
+	double ffb_torque_ref = 95.0;
+	double ffb_torque_exp = 1.0;      // force = (T / ref)^exp, soft-limited (AC's wheel force grows ~T^1.5)      // column torque (N m) for full FFB - fit per car with ac_replay ... ffb       // steering wheel angle at full lock (half the wheel's rotation)
 	double steer_lock = Deg2Rad(35.0);
 	double ackermann = 0.6;
 	double brake_torque = 3200.0;
@@ -68,7 +82,18 @@ struct CarSpec {
 	double shift_window_rpm = 900.0;
 	double dog_window_rpm = 2500.0;
 	double clutch_nm = 600.0;
+	// Driveline flex: torsional stiffness / damping of prop + half shafts, at the driven wheels (N m/rad,
+	// N m s/rad). 0 = rigid.
+	double driveline_k = 0.0, driveline_c = 0.0;
 	double cda = 0.7;
+	// Aero elements (AC aero.ini style): area, position relative to the CoM (body axes), angle, and lift /
+	// drag coefficient curves against angle of attack (deg). Lift + = downforce. Empty = cda drag only.
+	struct Wing {
+		Vec3 pos;
+		double area = 1.0, angle = 0.0, cl_gain = 1.0, cd_gain = 1.0;
+		std::vector<double> cl_aoa, cl, cd_aoa, cd;
+	};
+	std::vector<Wing> wings;
 	bool has_eye = false;
 	double eye[3] = {0, 0, 0};
 
