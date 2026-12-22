@@ -552,6 +552,36 @@ void TestFfbDriftSelfSteer() {
 	CHECK(weakest > 0.25, "pulls into countersteer while sliding: weakest %g", weakest);   // legacy curve FFB (no geometry)
 }
 
+// The wheel force must follow the kingpin torque the same way wherever the rim is: AC's does (ac_replay's
+// wheel table, BDC Miata and RX-7), so nothing may scale it by steering angle unless the switch is on.
+void TestFfbAcrossSteeringRange() {
+	FlatWorld w;
+	Vehicle base = Settled(KinCar(), w);
+	base.in.throttle = 0.5;
+	base.in.auto_shift = true;
+	base.in.direct_steer = true;
+	Run(4.0, base, w);
+	for (const double steer : {0.02, 0.05, 0.08, 0.1, 0.2, 0.4, 0.7, 1.0}) {
+		double force[2] = {0.0, 0.0};
+		for (int side = 0; side < 2; ++side) {
+			Vehicle v = base;
+			v.in.steer = side == 0 ? steer : -steer;
+			Vehicle shaped = v;
+			shaped.ffb_steer_shape = true;
+			Run(0.5, v, w);
+			Run(0.5, shaped, w);
+			const double x = v.SteerTorque() / v.ffb_torque_ref;
+			const double expected = x / std::sqrt(std::sqrt(1.0 + x * x * x * x));
+			force[side] = v.FfbForce();
+			CHECK(std::fabs(force[side] - expected) < 0.01, "steer %+.2f: force %.3f, column torque says %.3f", v.in.steer, force[side], expected);
+			const double scale = Clamp(0.25 + 1.85 * steer, 0.3, 1.0);
+			CHECK(std::fabs(shaped.FfbForce() - expected * scale) < 0.01, "switch on, steer %+.2f: %.3f, want %.3f", v.in.steer, shaped.FfbForce(), expected * scale);
+		}
+		CHECK(std::fabs(force[0] + force[1]) < 0.02, "steer %.2f: left and right mirror: %.3f %.3f", steer, force[0], force[1]);
+		CHECK(steer > 0.2 || std::fabs(force[0]) > 0.02, "steer %.2f: force reaches the rim near centre: %.3f", steer, force[0]);
+	}
+}
+
 void TestFfbLightOnCentre() {
 	// AC: ~0.1 at half a degree of front slip, ~0.4 at 2.5 deg - light around centre.
 	FlatWorld w;
@@ -815,6 +845,7 @@ int main() {
 		{"ac suspension", TestAcSuspension},
 		{"driveline flex", TestDrivelineFlex},
 		{"aero", TestAero},
+		{"ffb across steering range", TestFfbAcrossSteeringRange},
 		{"ffb light on centre", TestFfbLightOnCentre},
 		{"ffb low-speed fade", TestFfbLowSpeedFade},
 		{"ffb kerb rumble", TestFfbKerbRumble},

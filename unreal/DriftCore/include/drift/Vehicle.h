@@ -104,9 +104,9 @@ public:
 
 	Inputs in;
 	double air_t = 20.0, road_t = 25.0;   // deg C, for the tyre thermal model
-	double ffb_torque_ref = 95.0, ffb_torque_exp = 1.0;
-	double ffb_rim_damp = 0.0;
-	bool ffb_steer_shape = true;   // empirical steering-angle shaping of the wheel force (see Vehicle.cpp)   // N m per rad/s of rim motion: damps hands-off swing (measured 0.8 Hz full-scale oscillation)   // column torque for full force (kinematic steering)
+	double ffb_torque_ref = 95.0, ffb_torque_exp = 1.0;   // column torque for full force (kinematic steering)
+	double ffb_rim_damp = 0.0;      // N m per rad/s of rim motion: damps hands-off swing (measured 0.8 Hz full-scale oscillation)
+	bool ffb_steer_shape = false;   // scale the force down near centre by steering angle; not in AC's force (see Vehicle.cpp)
 	// All tyres back to temp (cold pressure as set); called once at construction with air_t + 5.
 	void ResetTires(double temp);
 
