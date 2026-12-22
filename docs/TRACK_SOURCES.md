@@ -1,0 +1,63 @@
+# Track sources: AC, ACC, Dirt Rally 2.0
+
+Personal project. Everything extracted from the owner's own game installs stays on this PC
+(or friends-only): never committed, never published. We reimplement readers from the formats,
+we do not copy anyone's code. Outputs go to `C:\Dev\ac_re\...` or `unreal/DriftGame/Tracks`
+(gitignored).
+
+## What DriftCore / DriftGame need from any track
+| Need | How the game takes it today |
+|---|---|
+| Road + run-off mesh | glTF merged per surface, node names `ROAD_n`, `KERB_n`, `GRASS_n`, `GRAVEL_n`, `DIRT_n`, `SAND_n`, `CONCRETE_n`, `WALL_n`; `_HIDDEN` = collision only |
+| Collision | `build_track_level.py` sets complex collision; `FDriftUnrealWorld` line-traces and reads the surface word from the mesh name |
+| Surface friction | not yet: the game uses fixed per-word values. `track.json` now carries the source's own table (`surfaces`, friction per KEY) ready for use |
+| Start points | `START` / `START_AHEAD` markers -> PlayerStart |
+| Centre line / AI line | none yet. Needed for the minimap, a ghost, lap timing, and (later) AI |
+| Props / environment | visual `VIS_n` chunks (150 m cells, merged by material); `keep_materials` keeps the source textures |
+
+## Assetto Corsa (done up to the road)
+- Files: `content/tracks/<id>/` : `<id>.kn5` + numbered side `.kn5` files, `models.ini` or
+  `models_<layout>.ini` (which files, which offset), `data/surfaces.ini` (+ `<layout>/data/`
+  overrides), `ai/fast_lane.ai` (centre/racing line), `map.png` + `data/map.ini`, `ui/`.
+- Reader code that exists: `Kn5Loader` (v5/6 kn5, unencrypted), `AcIni`, `ExternalTrackLoader.classify`
+  (mesh name `<digits><KEY>` -> surface), `UnrealAcTrackExporter`, and (new) `AcTrackPackage`
+  (models*.ini layouts, positions, surfaces.ini).
+- Found on a real track (2026-12): Kunos tracks (ks_red_bull_ring) keep the road, kerbs, walls
+  in `1.kn5`, not in `<id>.kn5`, and the pit dummies in another file. The old exporter read only the
+  main kn5, so it produced visuals and **no road**. Fixed: the exporter now takes the track folder,
+  reads the chosen layout's models file and merges every model (road, walls, kerbs, grass, sand...).
+  Single-kn5 mode (Brooklyn Park style) still works.
+- Still missing: `fast_lane.ai` reader (centre line), friction table consumed by DriftUnrealWorld,
+  ROTATION in models.ini (flagged as a warning), encrypted kn5 files (some paid DLC), multi-layout
+  `data/` extras (cameras, ai_hints), AC surface sound/vibration (`SIN_HEIGHT` bumps).
+- Risks: very large kn5 (311 MB main file; full visual export takes minutes and a 1 GB glb: use
+  `--physics-only` for a fast drivable test); some mods name road meshes outside the `1ROAD` pattern;
+  a few tracks position side files with a rotation.
+
+## Assetto Corsa Competizione (next block)
+- Files: Unreal Engine 4 `.pak` archives under `ACC/Content/Paks` (not kn5/ini). The track meshes are
+  `.uasset/.uexp/.ubulk` inside. Per the research, the paks may be AES-encrypted (a 2018 forum thread
+  mentions a key; unverified for current builds).
+- Reader needed: a pak reader (UAssetAPI is MIT; pak format is documented) + a mesh/spline reader
+  for UE4 static meshes. No open tool was found that exports ACC track meshes or centre lines.
+- Reusable: exporter back-end (glTF per surface, `track.json`), `build_track_level.py`, surface naming.
+  New: pak reader, UE4 mesh -> glTF, surface from material/physical-material names, spline/centre line.
+- Risks: encryption keys change per build; laser-scan meshes are huge; collision meshes may be separate
+  from render meshes; legal rule = personal use only, outputs stay private.
+
+## Dirt Rally 2.0 (weakest reference)
+- Files: Codemasters EGO engine; stage models are `.pssg`, collision/quad-tree data in `track.jpk`-style
+  files, inside `.nefs` archives (per forum reports). Route/pacenote/spline format not documented.
+- Reader needed: archive reader, PSSG mesh reader (or the EGO converters), collision + surface IDs,
+  stage route.
+- Reusable: the same glTF/surface/`track.json` back-end; new reader for everything else.
+- Risks: archives may be encrypted; surface-type IDs undocumented; stages are long (km) and need
+  streaming chunks; no centre-line data found.
+- Fallback that needs no extraction: build the stage road from our own telemetry or OSM
+  (`forza_session.gd` approach), which also keeps everything original.
+
+## Order of work
+1. (done) AC folder + layouts + surfaces table -> exporter.
+2. AC: read `surfaces.ini` friction in `FDriftUnrealWorld`; read `fast_lane.ai` -> centre line.
+3. DR2: try EGO File Converter / PSSG editor on one stage archive; decide from the result.
+4. ACC: pak reader + one static mesh -> glTF on one track.

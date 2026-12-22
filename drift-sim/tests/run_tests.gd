@@ -26,6 +26,7 @@ func _init() -> void:
 	test_scorer()
 	test_ac_import()
 	test_ac_export()
+	test_ac_track_package()
 	test_unreal_export()
 	await test_agent_tools()
 	test_kn5()
@@ -319,6 +320,31 @@ func test_ac_export() -> void:
 		check((-got.basis.z).dot(-want.basis.z) > 0.99, "AC_START_0 faces along the track")
 		ext.root.free()
 	check(ExternalTrackLoader.classify("1ROAD_12") == "asphalt" and ExternalTrackLoader.classify("2KERB") == "kerb" and ExternalTrackLoader.classify("1WALL") == "wall" and ExternalTrackLoader.classify("tree01") == "", "AC surface name classification")
+
+
+func test_ac_track_package() -> void:
+	# A made-up AC track folder (empty .kn5 files): layout resolution, side models, surfaces.ini.
+	var base := ProjectSettings.globalize_path("user://test_ac_track/mytrack")
+	for d in [base.path_join("data"), base.path_join("layout_a/data")]:
+		DirAccess.make_dir_recursive_absolute(d)
+	for f in ["mytrack.kn5", "1.kn5", "2.kn5", "pits.kn5"]:
+		FileAccess.open(base.path_join(f), FileAccess.WRITE).store_string("x")
+	var w := func(p: String, t: String) -> void: FileAccess.open(base.path_join(p), FileAccess.WRITE).store_string(t)
+	w.call("models_layout_a.ini", "[MODEL_0]\nFILE=mytrack.kn5\nPOSITION=0,0,0\n[MODEL_1]\nFILE=1.kn5\nPOSITION=10,2,-5\nROTATION=0,90,0\n[MODEL_2]\nFILE=missing.kn5\n[MODEL_3]\nFILE=pits.kn5\n")
+	w.call("models_layout_b.ini", "[MODEL_0]\nFILE=mytrack.kn5\n[MODEL_1]\nFILE=2.kn5\n")
+	w.call("data/surfaces.ini", "[SURFACE_0]\nKEY=ROAD\nFRICTION=0.97\nIS_VALID_TRACK=1\n[SURFACE_1]\nKEY=GRASS\nFRICTION=0.6\nIS_VALID_TRACK=0\n")
+	w.call("layout_a/data/surfaces.ini", "[SURFACE_0]\nKEY=ROAD\nFRICTION=0.9\nIS_PITLANE=0\n[SURFACE_1]\nKEY=PITLANE\nFRICTION=1\nIS_PITLANE=1\n")
+	var r := AcTrackPackage.resolve(base, "layout_a")
+	check(r.ok and r.models.size() == 3, "AC track package: layout_a lists its 3 existing models (missing file skipped)")
+	if r.ok:
+		check((r.models[1].position as Vector3).is_equal_approx(Vector3(-10, 2, 5)) and r.models[1].rotated, "AC track package: POSITION converted to our axes, ROTATION flagged")
+		check(is_equal_approx(r.surfaces.ROAD.friction, 0.9) and r.surfaces.PITLANE.pitlane, "AC track package: layout surfaces.ini overrides the track's")
+	var b := AcTrackPackage.resolve(base, "b")
+	check(b.ok and b.layout == "layout_b", "AC track package: layout name without the layout_ prefix")
+	if b.ok:
+		check(b.models.size() == 2 and not b.surfaces.GRASS.valid and is_equal_approx(b.surfaces.ROAD.friction, 0.97), "AC track package: layout b falls back to data/surfaces.ini")
+	check(not AcTrackPackage.resolve(base, "nope").ok, "AC track package: unknown layout is an error")
+	check(AcTrackPackage.resolve(base).layout == "layout_a", "AC track package: no models.ini picks the first layout")
 
 
 func test_agent_tools() -> void:
