@@ -13,6 +13,8 @@ var input: DriverInput
 var track_spec: Dictionary = {}
 var samples: Dictionary = {}
 var start_xform := Transform3D(Basis(), Vector3(0, 1, 0))
+## The track's AI racing line (AcFastLane) when the track has one: reset puts the car on it, facing along it.
+var racing_line: AcFastLane = null
 var clips: Array = []  # [{node, data, cooldown}]
 var pause_menu: Control
 var build_result: Dictionary = {}
@@ -33,6 +35,7 @@ func start(track: Dictionary, car_build: Dictionary) -> String:
 			return str(r.error)
 		add_child(r.root)
 		start_xform = r.start
+		racing_line = r.get("line")
 		tracker = TrackTracker.new({})
 	else:
 		var built := TrackBuilder.build(track)
@@ -163,10 +166,17 @@ func _unhandled_input(ev: InputEvent) -> void:
 		reset_car()
 
 
+## Target speed (m/s) of the racing line at the car, 0 when the track has no line.
+func line_speed() -> float:
+	return racing_line.speed_at(vehicle.global_position) if racing_line != null else 0.0
+
+
 func reset_car() -> void:
 	scorer.lose_chain("RESET")
 	var xf := start_xform
-	if tracker.valid():
+	if racing_line != null:
+		xf = racing_line.transform_at(racing_line.nearest(vehicle.global_position))
+	elif tracker.valid():
 		var i := tracker.nearest(vehicle.global_position, true)
 		xf = TrackSpec.transform_at(samples, float(i) / (samples.pos as PackedVector3Array).size(), 0.9)
 	vehicle.reset_to(xf)

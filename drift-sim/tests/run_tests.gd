@@ -27,6 +27,7 @@ func _init() -> void:
 	test_ac_import()
 	test_ac_export()
 	test_ac_track_package()
+	test_ac_fast_lane()
 	test_unreal_export()
 	await test_agent_tools()
 	test_kn5()
@@ -345,6 +346,81 @@ func test_ac_track_package() -> void:
 		check(b.models.size() == 2 and not b.surfaces.GRASS.valid and is_equal_approx(b.surfaces.ROAD.friction, 0.97), "AC track package: layout b falls back to data/surfaces.ini")
 	check(not AcTrackPackage.resolve(base, "nope").ok, "AC track package: unknown layout is an error")
 	check(AcTrackPackage.resolve(base).layout == "layout_a", "AC track package: no models.ini picks the first layout")
+
+
+## A made-up circular racing line in AC (v7) or ACC (v8) layout: radius r, n points, travelling counter-clockwise in AC's axes.
+func _fake_fast_lane(version: int, n: int, r: float) -> PackedByteArray:
+	var b := StreamPeerBuffer.new()
+	b.put_32(version)
+	b.put_32(n)
+	b.put_32(0)
+	b.put_32(0)
+	var step := TAU * r / float(n)
+	for i in n:
+		var a := TAU * float(i) / float(n)
+		var x := r * cos(a)
+		var z := r * sin(a)
+		if version == 7:
+			b.put_float(x)
+			b.put_float(10.0)
+			b.put_float(z)
+			b.put_float(step * i)
+		else:
+			b.put_double(x)
+			b.put_double(10.0)
+			b.put_double(z)
+			b.put_double(step * i)
+		b.put_32(i)
+	b.put_32(n)
+	if version == 8:
+		for _i in 4:
+			b.put_32(0)
+	for i in n:
+		if version == 7:
+			var v7 := [25.0, 0.5, 0.0, 0.0, r, 7.0, 5.0, 0.0, 1.0, 0.0, 1.0, 0.0, step, 0.0, 0.0, 0.0, 0.0, 0.0]
+			for f: float in v7:
+				b.put_float(f)
+		else:
+			var v8 := [r, 7.0, 5.0, 8.0, 6.0, 0.03, -1.0, 0.0, 1.0, 0.0, step * i, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+			for f: float in v8:
+				b.put_float(f)
+	return b.data_array
+
+
+func test_ac_fast_lane() -> void:
+	for version in [7, 8]:
+		var r := AcFastLane.load_bytes(_fake_fast_lane(version, 126, 100.0))
+		check(r.ok, "fast lane v%d: loads (%s)" % [version, r.get("error", "")])
+		if not r.ok:
+			continue
+		var l: AcFastLane = r.line
+		check(l.count == 126 and l.closed and l.validate().is_empty(), "fast lane v%d: closed loop, sane spacing (%s)" % [version, l.validate()])
+		check(absf(l.total_length - TAU * 100.0 * 125.0 / 126.0) < 1.0, "fast lane v%d: length %.1f m" % [version, l.total_length])
+		check(l.points[0].is_equal_approx(Vector3(-100, 10, 0)), "fast lane v%d: axes converted (-x, y, -z): %s" % [version, l.points[0]])
+		var xf := l.transform_at(10)
+		var along := (l.points[11] - l.points[9]).normalized()
+		check((-xf.basis.z).dot(along) > 0.99 and xf.basis.y.dot(Vector3.UP) > 0.99, "fast lane v%d: transform faces the direction of travel" % version)
+		check(l.nearest(l.points[40] + Vector3(0.5, 0, 0.5)) == 40, "fast lane v%d: nearest point" % version)
+		check(l.index_ahead(120, 30.0) == (120 + 6) % 126, "fast lane v%d: index ahead wraps around the lap" % version)
+		var want := 25.0 if version == 7 else minf(90.0, sqrt(1.1 * 9.81 * 100.0))
+		check(absf(l.speed[5] - want) < 0.5 and l.speed_source == ("recorded" if version == 7 else "from_radius"), "fast lane v%d: speed %.1f m/s (%s)" % [version, l.speed[5], l.speed_source])
+	var bad := _fake_fast_lane(8, 126, 100.0)
+	bad.encode_s32(0, 9)
+	check(not AcFastLane.load_bytes(bad).ok, "fast lane: unknown version is an error")
+	check(not AcFastLane.load_bytes(_fake_fast_lane(7, 126, 100.0).slice(0, 3000)).ok, "fast lane: truncated file is an error")
+	# A speed profile slows for a tight corner and recovers: radius 15 m for 10 points on a big loop.
+	var big := _fake_fast_lane(8, 400, 300.0)
+	var lr := AcFastLane.load_bytes(big)
+	var L: AcFastLane = lr.line
+	for i in range(200, 210):
+		L.radius[i] = 15.0
+	var prof := L.speed_profile()
+	check(prof[205] < 14.0 and prof[170] < prof[100] + 0.01 and prof[205] < prof[230], "fast lane: speed profile brakes for and accelerates out of a tight corner")
+	# find_fast_lane: model folder with ai/, and layout folders.
+	var base := ProjectSettings.globalize_path("user://test_fastlane/trk")
+	DirAccess.make_dir_recursive_absolute(base.path_join("layout_x/ai"))
+	FileAccess.open(base.path_join("layout_x/ai/fast_lane.ai"), FileAccess.WRITE).store_buffer(_fake_fast_lane(7, 126, 100.0))
+	check(ExternalTrackLoader.find_fast_lane(base.path_join("trk.kn5")).ends_with("layout_x/ai/fast_lane.ai"), "fast lane: found in the layout folder next to the model")
 
 
 func test_agent_tools() -> void:

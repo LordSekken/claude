@@ -96,9 +96,11 @@ static func load_model(path: String) -> Dictionary:
 		mi.add_child(body)
 		count += 1
 	var start := Transform3D(Basis(), Vector3(0, 2, 0))
+	var found_start := false
 	for nm in ["AC_START_0", "AC_HOTLAP_START_0", "AC_PIT_0"]:
 		var n := scene.find_child(nm, true, false)
 		if n is Node3D:
+			found_start = true
 			var gt := _global_xform(n as Node3D, scene)
 			var b := gt.basis.orthonormalized()
 			if ext != "kn5":
@@ -107,6 +109,17 @@ static func load_model(path: String) -> Dictionary:
 			break
 	if count == 0:
 		return {"ok": false, "error": "No meshes found in the model."}
+	# The track's AI racing line (AC ai/fast_lane.ai next to the model): gives the direction of travel and
+	# a speed profile. The spawn snaps to the line when the start dummy is within 40 m of it.
+	var line: AcFastLane = null
+	var lp := find_fast_lane(path)
+	if lp != "":
+		var lr := AcFastLane.load_file(lp)
+		if lr.ok and (lr.line as AcFastLane).validate().is_empty():
+			line = lr.line
+			var near := line.nearest(start.origin)
+			if line.points[near].distance_to(start.origin) < 40.0 or not found_start:
+				start = line.transform_at(near)
 	# Lighting if the file has none.
 	var env := WorldEnvironment.new()
 	var e := Environment.new()
@@ -121,7 +134,20 @@ static func load_model(path: String) -> Dictionary:
 	sun.rotation_degrees = Vector3(-55, 35, 0)
 	sun.shadow_enabled = true
 	root.add_child(sun)
-	return {"ok": true, "root": root, "start": start, "collision_meshes": count}
+	return {"ok": true, "root": root, "start": start, "collision_meshes": count, "line": line}
+
+
+## The fast_lane.ai that belongs to a track model: <dir>/ai/fast_lane.ai, else the first layout folder's.
+static func find_fast_lane(model_path: String) -> String:
+	var dir := model_path.replace("\\", "/").get_base_dir()
+	if FileAccess.file_exists(dir.path_join("ai/fast_lane.ai")):
+		return dir.path_join("ai/fast_lane.ai")
+	var subs := Array(DirAccess.get_directories_at(dir))
+	subs.sort()
+	for sub: String in subs:
+		if FileAccess.file_exists(dir.path_join(sub).path_join("ai/fast_lane.ai")):
+			return dir.path_join(sub).path_join("ai/fast_lane.ai")
+	return ""
 
 
 static func _collect(n: Node, out: Array[MeshInstance3D]) -> void:

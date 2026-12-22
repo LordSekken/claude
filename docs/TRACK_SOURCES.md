@@ -27,12 +27,23 @@ we do not copy anyone's code. Outputs go to `C:\Dev\ac_re\...` or `unreal/DriftG
   main kn5, so it produced visuals and **no road**. Fixed: the exporter now takes the track folder,
   reads the chosen layout's models file and merges every model (road, walls, kerbs, grass, sand...).
   Single-kn5 mode (Brooklyn Park style) still works.
-- Still missing: `fast_lane.ai` reader (centre line), friction table consumed by DriftUnrealWorld,
+- Racing line: `AcFastLane` reads `ai/fast_lane.ai` (v7). The exporter writes `racing_line.json`, the spawn faces along the line,
+  and Drift Lab's reset puts the car back on it.
+- Still missing: friction table consumed by DriftUnrealWorld,
   ROTATION in models.ini (flagged as a warning), encrypted kn5 files (some paid DLC), multi-layout
   `data/` extras (cameras, ai_hints), AC surface sound/vibration (`SIN_HEIGHT` bumps).
 - Risks: very large kn5 (311 MB main file; full visual export takes minutes and a 1 GB glb: use
   `--physics-only` for a fast drivable test); some mods name road meshes outside the `1ROAD` pattern;
   a few tracks position side files with a rotation.
+
+## Racing-line files (`AcFastLane`, AC v7 and ACC v8)
+Header 16 bytes: int32 version (7 AC / 8 ACC), int32 count, 2 zero ints. Then `count` points
+(AC: 20 bytes, float32 x y z + cumulative length + index; ACC: 36 bytes, float64 x y z + length + index),
+an int32 count (ACC: + 16 zero bytes), then `count` extras (AC: 18 x float32, 72 B; ACC: 20 x float32, 80 B):
+AC = speed m/s, gas, brake, lat_g, radius, side_left, side_right, camber, direction, normal xyz, length, forward xyz, tag, grade;
+ACC = radius, 4 edge distances, small slope-like value, turn side +-1, up xyz, cumulative length, forward xyz, 6 zero words.
+ACC files: `AC2/Content/Cache/<track>/fastlane.ai` for 25 tracks, 5.0 m spacing, no per-point speed (derived from radius).
+After the extras both versions carry a spatial grid (10 m cells -> point index lists), ignored.
 
 ## Assetto Corsa Competizione (next block)
 - Files: Unreal Engine 4 `.pak` archives under `ACC/Content/Paks` (not kn5/ini). The track meshes are

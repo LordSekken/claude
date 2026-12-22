@@ -109,6 +109,27 @@ static func export_track(track_path: String, out_dir: String, track_name := "", 
 			phys += int(counts[k])
 	if phys == 0:
 		warnings.append("no physics meshes (1ROAD, 1GRASS, ...) found: the car would have nothing to drive on")
+	# The AI racing line (ai/fast_lane.ai of the layout): the car starts facing along it.
+	var line: AcFastLane = null
+	var lp := ""
+	if pkg.get("ok", false):
+		for cand in [str(pkg.layout), "layout_" + str(pkg.layout).trim_prefix("layout_")]:
+			if cand != "" and FileAccess.file_exists(str(pkg.dir).path_join(cand).path_join("ai/fast_lane.ai")):
+				lp = str(pkg.dir).path_join(cand).path_join("ai/fast_lane.ai")
+				break
+	if lp == "":
+		lp = ExternalTrackLoader.find_fast_lane(str(models[0].path))
+	if lp != "":
+		var lr := AcFastLane.load_file(lp)
+		if lr.ok and (lr.line as AcFastLane).validate().is_empty():
+			line = lr.line
+			var near := line.nearest(start.origin)
+			if line.points[near].distance_to(start.origin) < 40.0 or start_rank == 99:
+				start = line.transform_at(near, 0.0)
+		else:
+			warnings.append("fast_lane.ai not used: %s" % (lr.get("error", "failed validation")))
+	elif start_rank != 99:
+		warnings.append("no ai/fast_lane.ai: no racing line, spawn direction from the pit dummy")
 	out.add_child(UnrealTrackExporter._marker("START", start.origin + Vector3.UP * 0.3))
 	out.add_child(UnrealTrackExporter._marker("START_AHEAD", start.origin + Vector3.UP * 0.3 - start.basis.z.normalized() * 5.0))
 
@@ -125,11 +146,15 @@ static func export_track(track_path: String, out_dir: String, track_name := "", 
 		err = UnrealTrackExporter.name_meshes(glb)
 	if err != OK:
 		return {"ok": false, "message": "glTF export failed (error %d)" % err}
+	if line != null:
+		JsonUtil.save_file(dir.path_join("racing_line.json"), {
+			"format": "drift_lab_racing_line_1", "closed": line.closed, "length": line.total_length, "speed_source": line.speed_source,
+			"columns": ["x", "y", "z", "speed_ms"], "points": line.to_rows(2)})
 	JsonUtil.save_file(dir.path_join("track.json"), {
 		"format": "drift_lab_unreal_track_1", "id": id, "name": track_name,
 		"source": "assetto_corsa", "keep_materials": true, "meshes": counts,
 		"layout": str(pkg.get("layout", "")), "models": models.map(func(m: Dictionary) -> String: return m.file),
-		"surfaces": pkg.get("surfaces", {}), "warnings": warnings,
+		"surfaces": pkg.get("surfaces", {}), "racing_line": line != null, "warnings": warnings,
 	})
 	return {"ok": phys > 0, "id": id, "counts": counts, "warnings": warnings,
 		"message": "Exported %s to %s (%s)%s" % [track_name, dir, counts, "" if warnings.is_empty() else " WARNINGS: " + "; ".join(warnings)]}
