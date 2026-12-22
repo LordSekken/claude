@@ -59,16 +59,16 @@ After the extras both versions carry a spatial grid (10 m cells -> point index l
 - Risks: encryption keys change per build; laser-scan meshes are huge; collision meshes may be separate
   from render meshes; legal rule = personal use only, outputs stay private.
 
-## Dirt Rally 2.0 (weakest reference)
-- Files: Codemasters EGO engine; stage models are `.pssg`, collision/quad-tree data in `track.jpk`-style
-  files, inside `.nefs` archives (per forum reports). Route/pacenote/spline format not documented.
-- Reader needed: archive reader, PSSG mesh reader (or the EGO converters), collision + surface IDs,
-  stage route.
-- Reusable: the same glTF/surface/`track.json` back-end; new reader for everything else.
-- Risks: archives may be encrypted; surface-type IDs undocumented; stages are long (km) and need
-  streaming chunks; no centre-line data found.
-- Fallback that needs no extraction: build the stage road from our own telemetry or OSM
-  (`forza_session.gd` approach), which also keeps everything original.
+## Dirt Rally 2.0 (readable with NeFS Edit's library)
+- Archives: `locations/<country>__<stage>.nefs` (NeFS 2.0, encrypted header + zlib chunks) open with NefsLib 0.6.0 (the library behind NeFS Edit,
+  MIT, https://github.com/EgoEngineModding/ego.nefsedit) - read-only listing and per-file extraction work headless. `game.dat` has its header
+  stripped (it is inside the exe): not touched yet. Extracted data lives on E:\dr2_extract, never in git.
+- A stage folder (Wales route 0, 255 files, 5 GB): per route `track_spline.xml` (centre/left/right splines, plain XML), `ai_track.xml` (EGO binary
+  XML: 1031 gates with road limits, brake/hold lines with corner speeds), co-driver call file (binary XML), `track.jpk` + `*.cqtc` (collision, boundary,
+  reset lines), `route_*.pssg` / `tracksplit.pssg` (visual mesh, ~3 GB), `surface_deg.xml` (surface blend, no friction numbers).
+- Our code: `drift-sim/tools/dr2_stage.py` reads the binary XML (format notes in its docstring), and builds `racing_line.json` (open line, per-point speed
+  and road limits) + `pacenotes.json`. The stored spline repeats stretches (59 jump-backs on Wales route 0): `dedupe_cps` removes them.
+- Not yet: the DR2 world frame -> our glb frame (needs one converted mesh), friction/grip and car physics (probably in game.dat / the exe).
 
 ## Order of work
 1. (done) AC folder + layouts + surfaces table -> exporter.
