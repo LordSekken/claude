@@ -109,6 +109,25 @@ void Run(double seconds, Vehicle& v, World& w, const std::function<void(double)>
 	}
 }
 
+// Flat road split by a paint/dust edge at x = edge_x; the special surface covers x > edge_x (and
+// optionally z > z_edge, so it can cover a single corner tyre).
+class EdgeSurfaceWorld : public FlatWorld {
+public:
+	double edge_x = 0.0, z_edge = -1e9;
+	Surface special = Surface::Paint;
+	GroundHit Raycast(const Vec3& from, const Vec3& to) override {
+		GroundHit h = FlatWorld::Raycast(from, to);
+		if (h.hit && h.point.x > edge_x && h.point.z > z_edge) h.surface = special;
+		return h;
+	}
+};
+
+void SetAsphaltSeams(bool on) {
+	SurfaceModel m = GetSurfaceModel();
+	m.surface[static_cast<int>(Surface::Asphalt)].seam_amp = on ? 0.004 : 0.0;
+	SetSurfaceModel(m);
+}
+
 void TestJsonParse() {
 	JsonValue v;
 	std::string err;
@@ -953,6 +972,184 @@ void TestSurfaceGravelDrift() {
 	CHECK(asp.max_up > 0.9 && grv.max_up > 0.9, "no rollover: up %.3f / %.3f", asp.max_up, grv.max_up);
 }
 
+void TestSurfaceFootprintEdge() {
+	// A paint edge under the tyre: the footprint grid blends grip progressively across the width; there is
+	// no jump from asphalt to paint at the centre point.
+	ResetSurfaceModel();
+	EdgeSurfaceWorld w;
+	w.edge_x = 0.0;
+	w.special = Surface::Paint;
+	const Vec3 up(0, 1, 0), fwd(0, 0, -1), right(1, 0, 0);
+	auto contact_at = [&](double cx) {
+		FootprintGrid grid;
+		SampleFootprint(w, Vec3(cx, 1.0, 0.0), up, fwd, right, 0.115, 0.31, 2.0, grid);
+		return ContactFromFootprint(grid);
+	};
+	const SurfaceContact c0 = contact_at(-0.20);
+	const SurfaceContact c1 = contact_at(-0.08);
+	const SurfaceContact c2 = contact_at(0.0);
+	const SurfaceContact c3 = contact_at(0.08);
+	const SurfaceContact c4 = contact_at(0.20);
+	const double paint_grip = GetSurfaceSample(Surface::Paint).grip;
+	std::printf("  footprint edge grip: %.3f %.3f %.3f %.3f %.3f (asphalt 1, paint %.2f)\n", c0.grip, c1.grip, c2.grip, c3.grip,
+	            c4.grip, paint_grip);
+	CHECK(std::fabs(c0.grip - 1.0) < 1e-9, "outside the edge: full asphalt grip %.3f", c0.grip);
+	CHECK(std::fabs(c4.grip - paint_grip) < 1e-9, "fully on paint: paint grip %.3f", c4.grip);
+	CHECK(c1.grip < c0.grip && c2.grip < c1.grip && c3.grip < c2.grip && c4.grip < c3.grip,
+	      "edge crossing is progressive across the tyre width: %.3f %.3f %.3f %.3f %.3f", c0.grip, c1.grip, c2.grip, c3.grip, c4.grip);
+	CHECK(c2.grip > paint_grip + 0.15 && c2.grip < 0.95, "centre on the edge is a real blend: %.3f", c2.grip);
+	const int pi = static_cast<int>(Surface::Paint);
+	CHECK(std::fabs(c2.weights[static_cast<size_t>(pi)] / 15.0 - 0.4) < 1e-9, "centre on edge: 40%% paint weight %.3f",
+	      c2.weights[static_cast<size_t>(pi)] / 15.0);
+}
+
+void TestSurfaceOneTirePaint() {
+	// One tyre (rear right) on a paint patch: only that wheel's contact grip drops; the others stay asphalt.
+	ResetSurfaceModel();
+	SetAsphaltSeams(false);
+	CarSpec spec = TestCar();
+	spec.track_f = 1.20;
+	spec.track_r = 1.80;   // front right footprint ends at 0.715, rear right starts at 0.785
+	EdgeSurfaceWorld w;
+	w.edge_x = 0.75;   // only the rear right wheel is fully past the edge
+	w.special = Surface::Paint;
+	Vehicle v = Settled(spec, w, 1.5);
+	const double paint_grip = GetSurfaceSample(Surface::Paint).grip;
+	CHECK(v.Wheel(3).contact && v.Wheel(3).contact_sample.grip < paint_grip + 0.05,
+	      "rear right on paint: grip %.3f (paint %.3f)", v.Wheel(3).contact_sample.grip, paint_grip);
+	for (int i = 0; i < 3; ++i)
+		CHECK(v.Wheel(i).contact_sample.grip > 0.95, "wheel %d still asphalt: grip %.3f", i, v.Wheel(i).contact_sample.grip);
+	CHECK(v.Wheel(3).contact_sample.road > 0.99 && v.Wheel(3).contact_sample.drag == 0.0,
+	      "paint is still road, with no drag: road %.2f drag %.2f", v.Wheel(3).contact_sample.road, v.Wheel(3).contact_sample.drag);
+	ResetSurfaceModel();
+}
+
+void TestSurfaceOneTireDustDrag() {
+	// One tyre (rear right) on dust whose grip is set equal to asphalt: the car still slows down more,
+	// because the dust drag is a separate contact input applied once along the tyre's forward axis.
+	ResetSurfaceModel();
+	SetAsphaltSeams(false);
+	{
+		SurfaceModel m = GetSurfaceModel();
+		SurfaceTuning& d = m.surface[static_cast<int>(Surface::Dust)];
+		d.static_friction = d.dynamic_friction = 1.0;   // same grip as asphalt
+		d.drag = 0.25;
+		d.bump_amp = 0.0;
+		SetSurfaceModel(m);
+	}
+	CarSpec spec = TestCar();
+	spec.track_f = 1.20;
+	spec.track_r = 1.80;   // front right footprint ends at 0.715, rear right starts at 0.785
+	EdgeSurfaceWorld w;
+	w.edge_x = 0.75;   // only the rear right wheel is fully on the dust strip (it runs the whole way along z)
+	w.special = Surface::Dust;
+	auto coast = [&](double drag) {
+		SurfaceModel m = GetSurfaceModel();
+		m.surface[static_cast<int>(Surface::Dust)].drag = drag;
+		SetSurfaceModel(m);
+		Vehicle v = Settled(spec, w, 1.0);
+		v.SetGear(0, true);
+		v.SetMotion(Vec3(0, 0, -20.0), Vec3());
+		for (int i = 0; i < 4; ++i) v.SetWheelOmega(i, 20.0 / v.Wheel(i).radius);
+		Run(1.5, v, w);
+		return v;
+	};
+	Vehicle with = coast(0.25);
+	Vehicle without = coast(0.0);
+	std::printf("  one tyre on dust: drag %.2f m/s vs no drag %.2f m/s after 1.5 s (contact drag %.2f, grip %.2f)\n",
+	            with.Speed(), without.Speed(), with.Wheel(3).contact_sample.drag, with.Wheel(3).contact_sample.grip);
+	CHECK(with.Wheel(3).contact_sample.drag > 0.2 && with.Wheel(0).contact_sample.drag == 0.0,
+	      "only the dust tyre carries drag: %.2f vs %.2f", with.Wheel(3).contact_sample.drag, with.Wheel(0).contact_sample.drag);
+	CHECK(with.Wheel(3).contact_sample.grip > 0.95, "dust tyre keeps its grip: %.3f", with.Wheel(3).contact_sample.grip);
+	CHECK(without.Speed() - with.Speed() > 0.5, "dust drag slows the car on its own: %.2f vs %.2f m/s", with.Speed(), without.Speed());
+	ResetSurfaceModel();
+}
+
+void TestRoughPavingKeepsGrip() {
+	// Rough paving: same grip curve as asphalt, but a much coarser contact roughness. The coarse texture
+	// raises the tyre load variation (bump) and the FFB road vibration while the grip stays at 1.0.
+	ResetSurfaceModel();
+	SetAsphaltSeams(false);
+	{
+		SurfaceModel m = GetSurfaceModel();
+		m.surface[static_cast<int>(Surface::Paving)].seam_amp = 0.0;   // isolate the texture roughness
+		SetSurfaceModel(m);
+	}
+	const SurfaceSampleInfo asp = GetSurfaceSample(Surface::Asphalt);
+	const SurfaceSampleInfo pav = GetSurfaceSample(Surface::Paving);
+	CHECK(pav.grip == asp.grip && pav.dynamic_grip == asp.dynamic_grip, "paving keeps asphalt grip: %g/%g vs %g/%g", pav.grip,
+	      pav.dynamic_grip, asp.grip, asp.dynamic_grip);
+	CHECK(pav.roughness > asp.roughness * 2.0, "paving is rougher: %.4f vs %.4f m", pav.roughness, asp.roughness);
+	CHECK(pav.drag == 0.0, "paving has no drag: %g", pav.drag);
+	auto run = [&](Surface surf, double& rms, double& ffb_amp, double& grip) {
+		FlatWorld w;
+		if (surf != Surface::Asphalt) { w.grass_x = -1.0; w.outer = surf; }
+		Vehicle v = Settled(TestCar(), w, 1.0);
+		v.SetGear(0, true);
+		v.SetMotion(Vec3(0, 0, -20.0), Vec3());
+		for (int i = 0; i < 4; ++i) v.SetWheelOmega(i, 20.0 / v.Wheel(i).radius);
+		const double dt = 1.0 / 240.0;
+		double sum = 0.0, sum2 = 0.0, gsum = 0.0, ffb = 0.0;
+		int n = 0;
+		for (int i = 0; i < static_cast<int>(1.5 / dt); ++i) {
+			v.Step(dt, w);
+			if (i < static_cast<int>(0.3 / dt)) continue;
+			const double fz = v.Wheel(0).fz + v.Wheel(1).fz;
+			sum += fz;
+			sum2 += fz * fz;
+			gsum += v.Wheel(0).surface_grip;
+			ffb = std::fmax(ffb, v.FfbVibration(Vehicle::kVibRoad).amp);
+			++n;
+		}
+		const double mean = sum / n;
+		rms = std::sqrt(std::fmax(0.0, sum2 / n - mean * mean));
+		ffb_amp = ffb;
+		grip = gsum / n;
+	};
+	double rms_a = 0, ffb_a = 0, grip_a = 0, rms_p = 0, ffb_p = 0, grip_p = 0;
+	run(Surface::Asphalt, rms_a, ffb_a, grip_a);
+	run(Surface::Paving, rms_p, ffb_p, grip_p);
+	std::printf("  rough paving: load RMS %.0f vs %.0f N, FFB road %.3f vs %.3f, grip %.3f vs %.3f\n", rms_p, rms_a, ffb_p, ffb_a,
+	            grip_p, grip_a);
+	CHECK(std::fabs(grip_p - grip_a) < 0.02 && grip_p > 0.97, "rough paving keeps grip: %.3f vs asphalt %.3f", grip_p, grip_a);
+	CHECK(rms_p > rms_a * 1.5, "rough paving feels coarse in the bump: %.0f vs %.0f N RMS", rms_p, rms_a);
+	CHECK(ffb_p > ffb_a * 1.5 && ffb_p > 0.02, "rough paving raises FFB road vibration: %.3f vs %.3f", ffb_p, ffb_a);
+	ResetSurfaceModel();
+}
+
+void TestExternalContactSampleFfb() {
+	// The external (Chrono) path feeds the same contact sample into the vehicle: kerb share, roughness and
+	// loose share drive the same FFB channels as the native footprint path.
+	ResetSurfaceModel();
+	CarSpec spec = TestCar();
+	Vehicle v(spec);
+	v.Reset(Vec3(0, (spec.radius_f + spec.radius_r) * 0.5 + 0.05, 0), Mat3::Identity());
+	Vehicle::ExternalState s;
+	s.origin = Vec3(0, 0.35, 0);
+	s.rot = Mat3::Identity();
+	s.vel = Vec3(0, 0, -10.0);   // moving, so the FFB fade/vibration speed gate is open
+	s.wheel[0].center_local = Vec3(-0.7, 0.0, -1.2);
+	s.wheel[1].center_local = Vec3(0.7, 0.0, -1.2);
+	for (int i = 0; i < 4; ++i) {
+		s.wheel[i].contact = true;
+		s.wheel[i].point = Vec3(i % 2 ? 0.7 : -0.7, 0.0, 1.2);
+		s.wheel[i].fz = 3000.0;
+		s.wheel[i].has_contact = true;
+		s.wheel[i].contact_sample = MakeSurfaceContact(Surface::Asphalt);
+	}
+	SurfaceContact kerb = MakeSurfaceContact(Surface::Kerb);
+	s.wheel[0].contact_sample = kerb;
+	v.ApplyExternal(s, 1.0 / 60.0);
+	CHECK(std::fabs(v.Wheel(0).contact_sample.kerb - 1.0) < 1e-9, "external kerb share copied: %.2f", v.Wheel(0).contact_sample.kerb);
+	CHECK(v.FfbVibration(Vehicle::kVibKerb).amp > 0.02, "external kerb sample drives kerb rumble: %.3f", v.FfbVibration(Vehicle::kVibKerb).amp);
+	s.wheel[0].contact_sample = MakeSurfaceContact(Surface::Dust);
+	v.ApplyExternal(s, 1.0 / 60.0);
+	CHECK(std::fabs(v.Wheel(0).contact_sample.drag - GetSurfaceSample(Surface::Dust).drag) < 1e-9,
+	      "external dust drag copied: %.3f", v.Wheel(0).contact_sample.drag);
+	CHECK(v.Wheel(0).contact_sample.loose > 0.99, "external dust loose share copied: %.2f", v.Wheel(0).contact_sample.loose);
+	ResetSurfaceModel();
+}
+
 // Flat road with a kerb strip between z1 (near) and z0 (far, more negative).
 class StripWorld : public FlatWorld {
 public:
@@ -1014,12 +1211,6 @@ Vehicle Cruiser(const CarSpec& spec, World& w, double speed, int gear) {
 	for (int i = 0; i < 4; ++i) v.SetWheelOmega(i, speed / v.Wheel(i).radius);
 	v.SetEngineRpm(speed / v.Wheel(2).radius * spec.gears[static_cast<size_t>(gear - 1)] * spec.final_drive * 60.0 / kTau);
 	return v;
-}
-
-void SetAsphaltSeams(bool on) {
-	SurfaceModel m = GetSurfaceModel();
-	m.surface[static_cast<int>(Surface::Asphalt)].seam_amp = on ? 0.004 : 0.0;
-	SetSurfaceModel(m);
 }
 
 void TestKerbKick() {
@@ -1592,6 +1783,11 @@ int main() {
 		{"surface curves", TestSurfaceCurves},
 		{"surface ini", TestSurfaceIni},
 		{"surface gravel drift", TestSurfaceGravelDrift},
+		{"surface footprint edge blend", TestSurfaceFootprintEdge},
+		{"surface one tyre paint", TestSurfaceOneTirePaint},
+		{"surface one tyre dust drag", TestSurfaceOneTireDustDrag},
+		{"surface rough paving keeps grip", TestRoughPavingKeepsGrip},
+		{"external contact sample FFB", TestExternalContactSampleFfb},
 		{"kerb kick", TestKerbKick},
 		{"seam kick", TestSeamKick},
 		{"coarse asphalt grows with speed", TestCoarseAsphaltSpeed},

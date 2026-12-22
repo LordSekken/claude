@@ -113,7 +113,7 @@ FDriftAudioParams FDriftAudioParams::FromVehicle(const drift::Vehicle& V)
 		A.SlipRatio = static_cast<float>(W.slip_ratio);
 		A.SlipAngle = static_cast<float>(W.slip_angle);
 		A.Load = W.contact ? static_cast<float>(FMath::Max(0.0, W.fz)) : 0.f;
-		A.bOnRoad = drift::GetSurfaceInfo(W.surface).road;
+		A.bOnRoad = W.contact_sample.road >= 0.5;
 		A.Pan = W.left ? -1.f : 1.f;
 	}
 	return P;

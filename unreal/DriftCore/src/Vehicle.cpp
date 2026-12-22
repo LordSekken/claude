@@ -4,6 +4,29 @@
 
 namespace drift {
 
+void SampleFootprint(World& world, const Vec3& from, const Vec3& up, const Vec3& fwd, const Vec3& right,
+                     double half_width, double radius, double ray_length, FootprintGrid& out) {
+	for (int row = 0; row < kFootprintRows; ++row) {
+		const double dz = (row - 1) * (radius * 0.3);
+		for (int col = 0; col < kFootprintCols; ++col) {
+			const double dx = (col - 2) * (half_width * 0.5);
+			const Vec3 fk = from + right * dx + fwd * dz;
+			GroundHit& h = out.hits[row * kFootprintCols + col];
+			h = world.Raycast(fk, fk - up * ray_length);
+		}
+	}
+}
+
+SurfaceContact ContactFromFootprint(const FootprintGrid& grid) {
+	SurfaceContact c;
+	for (int i = 0; i < kFootprintSamples; ++i) {
+		const GroundHit& h = grid.hits[i];
+		if (h.hit) AddSurfaceContact(c, h.surface, 1.0);
+	}
+	NormalizeSurfaceContact(c);
+	return c;
+}
+
 namespace {
 // Piecewise-linear lookup, clamped at the ends.
 double Interp(const std::vector<double>& x, const std::vector<double>& y, double v) {
@@ -242,7 +265,7 @@ void Vehicle::SubStep(double dt, World& world) {
 	on_road_wheels_ = 0;
 	for (WheelState& wh : wheels_) {
 		if (!wh.contact) continue;
-		if (GetSurfaceInfo(wh.surface).road) ++on_road_wheels_;
+		if (wh.contact && wh.contact_sample.road >= 0.5) ++on_road_wheels_;
 		Vec3 wf = Rotated(fwd, up, -wh.steer);
 		wf = (wf - wh.normal * wf.Dot(wh.normal)).Normalized();
 		Vec3 ws = wh.normal.Cross(wf).Normalized() * -1.0;   // the car's right
@@ -279,11 +302,10 @@ void Vehicle::SubStep(double dt, World& world) {
 		// Load acts along the ground normal: the suspension arms react the part
 		// of the strut force that isn't (else a pitched car creeps at rest).
 		Vec3 f = wh.dir_f * wh.fx + wh.dir_s * wh.fy + wh.normal * wh.fz;
-		// Drag term of the old flat model (legacy switch); the new model folds it into the friction curve.
-		if (GetSurfaceModel().legacy_flat) {
-			const double drag = GetSurfaceInfo(wh.surface).drag;
-			if (drag > 0.0) f -= wh.dir_f * (Sign(wh.v_long) * drag * wh.fz);
-		}
+		// Surface drag (loose/dusty ground, or the legacy flat model's drag): separate from the tyre's
+		// grip, applied once along the tyre's forward axis. The contact value is already blended over
+		// the footprint, and the legacy switch selects the legacy drag inside GetSurfaceSample.
+		if (wh.contact_sample.drag > 0.0) f -= wh.dir_f * (Sign(wh.v_long) * wh.contact_sample.drag * wh.fz);
 		force_acc_ += f;
 		torque_acc_ += (wh.point - com_).Cross(f);
 	}
@@ -482,9 +504,12 @@ void Vehicle::UpdateSuspension(World& world, double dt) {
 		return f;
 	};
 
-	// Footprint sampling: rays across the tyre width and along the contact patch. Each ray gives the mesh
-	// height plus the surface's authored height offset at that point; the wheel takes the averaged point
-	// and normal. A kerb edge, seam or coarse patch therefore hits one side of the footprint first.
+	// Footprint sampling: a 5 x 3 grid across the tyre width and along the contact patch. Each ray gives
+	// the mesh height plus the surface's authored height offset at that point; the wheel takes the
+	// averaged point and normal from the five cross samples (road-height footprint), and blends the
+	// surface contacts of all 15 samples into one contact: grip curve, roughness and drag. A kerb edge,
+	// paint line or coarse patch therefore affects one side of the footprint first and blends across
+	// the tyre width as the wheel crosses it, instead of flipping at the centre point.
 	Vec3 fwd_h = Forward() - up * Forward().Dot(up);
 	Vec3 right_h = Right() - up * Right().Dot(up);
 	if (fwd_h.Length() > 1e-4) fwd_h = fwd_h.Normalized();
@@ -495,16 +520,17 @@ void Vehicle::UpdateSuspension(World& world, double dt) {
 		const Vec3 from = origin + rot_ * (wh.mount + Vec3(wh.kin_centre.x, 0.0, wh.kin_centre.z));
 		const double length = wh.travel + wh.radius;
 		wh.prev_compression = wh.compression;
-		const Vec3 offs[5] = {Vec3(), right_h * wh.half_width, right_h * -wh.half_width,
-		                      fwd_h * (wh.radius * 0.3), fwd_h * (wh.radius * -0.3)};
+		FootprintGrid grid;
+		SampleFootprint(world, from, up, fwd_h, right_h, wh.half_width, wh.radius, length, grid);
+		// The road-height cross: centre, right, left, front, back (same five samples as before).
+		const int gi[5] = {kFootprintCols + 2, kFootprintCols + 4, kFootprintCols + 0, 2 * kFootprintCols + 2, 2};
 		Vec3 pts[5], mesh_pts[5];
 		bool ok[5] = {false, false, false, false, false};
 		Vec3 nrm;
 		Vec3 avg;
 		int hits = 0;
 		for (int k = 0; k < 5; ++k) {
-			const Vec3 fk = from + offs[k];
-			GroundHit hit = world.Raycast(fk, fk - up * length);
+			const GroundHit& hit = grid.hits[gi[k]];
 			if (!hit.hit) continue;
 			ok[k] = true;
 			pts[k] = hit.point + up * SurfaceHeightOffset(hit.surface, hit.point);
@@ -516,12 +542,14 @@ void Vehicle::UpdateSuspension(World& world, double dt) {
 		}
 		if (!ok[0]) {
 			wh.contact = false;
+			wh.contact_sample = MakeSurfaceContact(wh.surface);
 			wh.compression = 0.0;
 			wh.tyre_deflect = wh.tyre_deflect0;
 			wh.fz = 0.0;
 			continue;
 		}
 		wh.contact = true;
+		wh.contact_sample = ContactFromFootprint(grid);
 		wh.point = avg * (1.0 / hits);
 		Vec3 normal;
 		if (ok[1] && ok[2] && ok[3] && ok[4]) {
@@ -636,9 +664,11 @@ Vec2 Vehicle::TireForce(WheelState& wh, double omega, double dt) const {
 	const double v_slide = std::sqrt(slide_x * slide_x + wh.v_lat * wh.v_lat);
 	wh.slip_ratio = sr;
 	wh.slip_angle = sa;
-	// Surface curve: static at standstill, dynamic once the patch slides at slip_speed.
-	const double grip = SurfaceFriction(wh.surface, v_slide);
+	// Surface curve evaluated on the blended footprint contact: static at standstill, dynamic once the
+	// patch slides at slip_speed. Grip is separate from the contact's roughness and drag.
+	const double grip = SurfaceContactGrip(wh.contact_sample, v_slide);
 	wh.surface_grip = grip;
+	wh.contact_sample.grip = grip;
 	return wh.tire.Compute(sr, sa, wh.fz, grip, v_slide, wh.ts);
 }
 
@@ -771,7 +801,8 @@ void Vehicle::ApplyExternal(const ExternalState& s, double dt) {
 		wh.slip_ratio = e.slip_ratio;
 		wh.slip_angle = e.slip_angle;
 		wh.surface = e.surface;
-		if (wh.contact) ++on_road_wheels_;
+		wh.contact_sample = e.has_contact ? e.contact_sample : MakeSurfaceContact(e.surface);
+		if (wh.contact && wh.contact_sample.road >= 0.5) ++on_road_wheels_;
 		if (wh.front && wh.contact) slip_sum += wh.slip_angle * wh.fz, fz_sum += wh.fz;
 	}
 	const Vec3 up = Up(), fwd = Forward(), right = Right();
@@ -857,29 +888,33 @@ double Vehicle::FfbCommon(double dt, double torque_ref) {
 
 	// Vibrations as AC builds them (Car::pollControls), all faded in over the first 1 m/s.
 	const double on = Clamp(speed, 0.0, 1.0);
-	bool kerb = false, fronts_loaded = fronts > 0;
-	double slip = 0.0;
+	double kerb = 0.0, rough = 0.0, fronts_loaded = fronts > 0 ? 1.0 : 0.0, slip = 0.0;
 	for (const WheelState& wh : wheels_) {
-		if (wh.front && wh.fz < 1.0) fronts_loaded = false;
+		if (wh.front && wh.fz < 1.0) fronts_loaded = 0.0;
 		if (!wh.contact) continue;
-		if (wh.surface == Surface::Kerb) kerb = true;
+		// Blended footprint inputs: kerb rumble and road buzz follow the share of the footprint on
+		// kerb and the contact roughness (m of texture), not a per-surface flag at the wheel centre.
+		kerb = std::fmax(kerb, wh.contact_sample.kerb);
+		if (wh.front) rough = std::fmax(rough, wh.contact_sample.roughness);
 		// Normalised slip (1 = at the tyre's peak), any wheel.
 		const TireParams& tp = wh.tire.Params();
 		const double nd = std::hypot(wh.slip_angle / tp.peak_slip_angle, wh.slip_ratio / tp.peak_slip_ratio);
 		slip = std::fmax(slip, 0.75 * nd);
 	}
 	if (slip <= 1.0) slip *= slip;
-	// Kerb: sawtooth over distance (AC: the surface's VIBRATION_LENGTH; stripes ~0.6 m), any wheel on a
-	// kerb while both fronts carry load.
+	// Kerb: sawtooth over distance (AC: the surface's VIBRATION_LENGTH; stripes ~0.6 m), scaled by the
+	// footprint's kerb share while both fronts carry load.
 	FfbVib& vk = ffb_vib_[kVibKerb];
 	vk.wave = FfbWave::Saw;
-	vk.amp = kerb && fronts_loaded ? ffb_fx.kerb * 0.6 * on : 0.0;
+	vk.amp = kerb > 0.0 && fronts_loaded > 0.0 ? ffb_fx.kerb * 0.6 * kerb * on : 0.0;
 	vk.hz = Clamp(speed / 0.6, 1.0, 200.0);
-	// Road buzz: AC's "road" = sin(30 rad per metre travelled) x |vertical g|. Half strength here: the
-	// physical column torque already carries the bumps and kerbs (see ComputeFfb).
+	// Road buzz: AC's "road" = sin(30 rad per metre travelled), amplitude from the footprint's contact
+	// roughness. The physical bumps already reach the column through the kingpin torque (ComputeFfb),
+	// so the haptic channel uses the contact roughness directly instead of counting vertical g again.
 	FfbVib& vr = ffb_vib_[kVibRoad];
 	vr.wave = FfbWave::Sine;
-	vr.amp = ffb_fx.road * 0.5 * Clamp(std::fabs(ffb_vert_g_), 0.0, 1.0) * on;
+	const double rough_amp = Clamp(rough / 0.004, 0.0, 1.0);
+	vr.amp = ffb_fx.road * 0.5 * rough_amp * Clamp(speed / 15.0, 0.0, 1.0) * on;
 	vr.hz = Clamp(speed * 30.0 / kTau, 1.0, 200.0);
 	// Tyre slip: 0.4 x (0.75 x normalised slip)^2 (linear past 1), 120 rad/s = 19 Hz.
 	FfbVib& vs = ffb_vib_[kVibSlip];
@@ -1033,10 +1068,11 @@ void Vehicle::ComputeFfb(double dt) {
 		// which pulls the rim right (+).
 		slip_sum += wh.slip_angle * wh.fz;
 		fz_sum += wh.fz;
-		if (wh.surface != Surface::Kerb && !GetSurfaceInfo(wh.surface).road) {
+		// Off-road rumble scaled by the footprint's loose fraction, so an edge crossing blends it.
+		if (wh.contact_sample.loose > 0.0) {
 			rng_ = rng_ * 1664525u + 1013904223u;
 			const double r = static_cast<double>(rng_ >> 8) / 16777216.0;
-			rumble += (r - 0.5) * 0.12 * Clamp(speed / 10.0, 0.0, 1.0);
+			rumble += (r - 0.5) * 0.12 * wh.contact_sample.loose * Clamp(speed / 10.0, 0.0, 1.0);
 		}
 	}
 	const double static_front = spec_.mass * kGravity * (1.0 - spec_.com_from_front / spec_.wheelbase);

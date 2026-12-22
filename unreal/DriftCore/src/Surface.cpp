@@ -34,17 +34,22 @@ SurfaceModel DefaultModel() {
 	set(Surface::Asphalt, 1.00, 1.00, 2.0, 0.00, true, 1.00, 0.00);
 	set(Surface::Kerb, 0.93, 0.93, 2.0, 0.00, true, 0.93, 0.00);
 	set(Surface::Concrete, 0.95, 0.95, 2.0, 0.00, true, 0.95, 0.00);
-	// Loose surfaces: grip rises with sliding until the dynamic value.
-	set(Surface::Dirt, 0.72, 0.90, 2.0, 0.00, false, 0.72, 0.05);
-	set(Surface::Grass, 0.58, 0.66, 2.0, 0.00, false, 0.58, 0.09);
-	set(Surface::Gravel, 0.55, 0.90, 2.0, 0.00, false, 0.55, 0.20);
-	set(Surface::Sand, 0.50, 0.85, 2.0, 0.00, false, 0.50, 0.30);
-	set(Surface::Snow, 0.50, 0.40, 2.0, 0.00, false, 0.50, 0.10);
+	// Loose surfaces: grip rises with sliding until the dynamic value, and they drag the car down
+	// separately from that grip (the drag coefficient multiplies Fz along the tyre's forward axis).
+	set(Surface::Dirt, 0.72, 0.90, 2.0, 0.04, false, 0.72, 0.05);
+	set(Surface::Grass, 0.58, 0.66, 2.0, 0.06, false, 0.58, 0.09);
+	set(Surface::Gravel, 0.55, 0.90, 2.0, 0.12, false, 0.55, 0.20);
+	set(Surface::Sand, 0.50, 0.85, 2.0, 0.22, false, 0.50, 0.30);
+	set(Surface::Snow, 0.50, 0.40, 2.0, 0.06, false, 0.50, 0.10);
 	// Hard low-grip surfaces lose grip when sliding.
 	set(Surface::Ice, 0.18, 0.12, 1.5, 0.00, true, 0.18, 0.00);
-	set(Surface::Mud, 0.40, 0.60, 2.0, 0.00, false, 0.40, 0.15);
+	set(Surface::Mud, 0.40, 0.60, 2.0, 0.10, false, 0.40, 0.15);
 	set(Surface::Rock, 0.90, 0.80, 2.0, 0.00, true, 0.90, 0.00);
 	set(Surface::Paint, 0.35, 0.28, 2.0, 0.00, true, 0.35, 0.00);
+	// Paving has full asphalt grip but a much coarser bump texture (roughness without lost grip).
+	set(Surface::Paving, 1.00, 1.00, 2.0, 0.00, true, 1.00, 0.00);
+	// Dust: loose, dusty ground. Its grip is moderate and it drags strongly on its own.
+	set(Surface::Dust, 0.62, 0.82, 2.0, 0.14, false, 0.62, 0.16);
 	// Authored road detail (real scales): asphalt aggregate is mm-scale at a few cm wavelength, a kerb is a
 	// few cm high, expansion joints are a few mm deep.
 	auto detail = [&](Surface s, double amp, double wave, double raise, double seam_amp, double seam_spacing) {
@@ -67,6 +72,8 @@ SurfaceModel DefaultModel() {
 	detail(Surface::Mud, 0.008, 0.30, 0.0, 0.0, 16.0);
 	detail(Surface::Rock, 0.008, 0.15, 0.0, 0.0, 16.0);
 	detail(Surface::Paint, 0.001, 0.35, 0.0, 0.0, 16.0);
+	detail(Surface::Paving, 0.005, 0.07, 0.0, 0.003, 12.0);
+	detail(Surface::Dust, 0.004, 0.28, 0.0, 0.0, 16.0);
 	return m;
 }
 
@@ -90,6 +97,7 @@ bool ParseSurface(const std::string& name, Surface& out) {
 		{"concrete", Surface::Concrete}, {"dirt", Surface::Dirt}, {"grass", Surface::Grass},
 		{"gravel", Surface::Gravel}, {"sand", Surface::Sand}, {"snow", Surface::Snow},
 		{"ice", Surface::Ice}, {"mud", Surface::Mud}, {"rock", Surface::Rock}, {"paint", Surface::Paint},
+		{"paving", Surface::Paving}, {"dust", Surface::Dust},
 	};
 	for (const auto& n : kNames)
 		if (name == n.name) { out = n.s; return true; }
@@ -118,6 +126,83 @@ SurfaceInfo GetSurfaceInfo(Surface s) {
 	const SurfaceTuning& t = g_model.surface[i];
 	if (g_model.legacy_flat) return {t.legacy_grip, t.legacy_drag, t.road};
 	return {t.static_friction, t.drag, t.road};
+}
+
+SurfaceSampleInfo GetSurfaceSample(Surface s) {
+	SurfaceSampleInfo out;
+	const int i = static_cast<int>(s);
+	if (i < 0 || i >= kSurfaceCount) return out;
+	const SurfaceTuning& t = g_model.surface[i];
+	out.roughness = t.bump_amp;
+	out.road = t.road ? 1.0 : 0.0;
+	out.kerb = s == Surface::Kerb ? 1.0 : 0.0;
+	out.loose = (!t.road && s != Surface::Kerb) ? 1.0 : 0.0;
+	if (g_model.legacy_flat) {
+		out.grip = t.legacy_grip;
+		out.dynamic_grip = t.legacy_grip;
+		out.slip_speed = 1.0;   // flat: the curve never moves off the legacy multiplier
+		out.drag = t.legacy_drag;
+	} else {
+		out.grip = t.static_friction;
+		out.dynamic_grip = t.dynamic_friction;
+		out.slip_speed = t.slip_speed;
+		out.drag = t.drag;
+	}
+	return out;
+}
+
+SurfaceContact MakeSurfaceContact(Surface s) {
+	SurfaceContact c;
+	AddSurfaceContact(c, s, 1.0);
+	NormalizeSurfaceContact(c);
+	return c;
+}
+
+void AddSurfaceContact(SurfaceContact& out, Surface s, double weight) {
+	const int i = static_cast<int>(s);
+	if (i < 0 || i >= kSurfaceCount || weight <= 0.0) return;
+	out.weights[static_cast<size_t>(i)] += weight;
+}
+
+void NormalizeSurfaceContact(SurfaceContact& c) {
+	double sum = 0.0, rough = 0.0, drag = 0.0, road = 0.0, kerb = 0.0, loose = 0.0, grip = 0.0;
+	int dom = static_cast<int>(Surface::Asphalt);
+	double dom_w = 0.0;
+	for (int i = 0; i < kSurfaceCount; ++i) {
+		const double w = c.weights[static_cast<size_t>(i)];
+		if (w <= 0.0) continue;
+		const SurfaceSampleInfo si = GetSurfaceSample(static_cast<Surface>(i));
+		sum += w;
+		rough += w * si.roughness;
+		drag += w * si.drag;
+		road += w * si.road;
+		kerb += w * si.kerb;
+		loose += w * si.loose;
+		grip += w * si.grip;
+		if (w > dom_w) { dom_w = w; dom = i; }
+	}
+	if (sum <= 1e-12) {
+		c = MakeSurfaceContact(Surface::Asphalt);
+		return;
+	}
+	c.grip = grip / sum;
+	c.roughness = rough / sum;
+	c.drag = drag / sum;
+	c.road = road / sum;
+	c.kerb = kerb / sum;
+	c.loose = loose / sum;
+	c.dominant = dom;
+}
+
+double SurfaceContactGrip(const SurfaceContact& c, double v_slide) {
+	double sum = 0.0, grip = 0.0;
+	for (int i = 0; i < kSurfaceCount; ++i) {
+		const double w = c.weights[static_cast<size_t>(i)];
+		if (w <= 0.0) continue;
+		sum += w;
+		grip += w * SurfaceFriction(static_cast<Surface>(i), v_slide);
+	}
+	return sum > 1e-12 ? grip / sum : SurfaceFriction(Surface::Asphalt, v_slide);
 }
 
 double SurfaceHeightOffset(Surface s, const Vec3& p) {

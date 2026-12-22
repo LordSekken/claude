@@ -20,11 +20,35 @@
 
 namespace drift {
 
-enum class Surface { Asphalt, Kerb, Concrete, Dirt, Grass, Gravel, Sand, Snow, Ice, Mud, Rock, Paint, Count };
+enum class Surface { Asphalt, Kerb, Concrete, Dirt, Grass, Gravel, Sand, Snow, Ice, Mud, Rock, Paint, Paving, Dust, Count };
 struct SurfaceInfo {
 	double grip;
 	double drag;
 	bool road;
+};
+// One surface's three separate contact inputs: the grip curve (static -> dynamic at slip_speed m/s),
+// roughness (the bump texture amplitude, m) and drag (longitudinal drag coefficient on Fz).
+struct SurfaceSampleInfo {
+	double grip = 1.0;
+	double dynamic_grip = 1.0;
+	double slip_speed = 2.0;
+	double roughness = 0.0;
+	double drag = 0.0;
+	double road = 1.0;
+	double kerb = 0.0;
+	double loose = 0.0;
+};
+// A tyre footprint's blended contact: surface weights across the samples plus the resulting grip,
+// roughness and drag. SurfaceContactGrip() evaluates the grip curve at the current sliding speed.
+struct SurfaceContact {
+	std::array<double, static_cast<int>(Surface::Count)> weights{};
+	double grip = 1.0;
+	double roughness = 0.0;
+	double drag = 0.0;
+	double road = 1.0;
+	double kerb = 0.0;
+	double loose = 0.0;
+	int dominant = static_cast<int>(Surface::Asphalt);
 };
 // Per-surface friction curve: multiplier on the tyre's peak mu, from static (standing) to dynamic
 // (sliding), reached at slip_speed m/s of contact-patch slip. Loose surfaces rise (dynamic > static),
@@ -57,6 +81,13 @@ bool LoadSurfaceIni(const char* path, std::string* error = nullptr);
 // Grip multiplier for surface s at contact-patch sliding speed v_slide (m/s).
 double SurfaceFriction(Surface s, double v_slide);
 SurfaceInfo GetSurfaceInfo(Surface s);
+SurfaceSampleInfo GetSurfaceSample(Surface s);
+// Contact blending: MakeSurfaceContact is one surface at full weight; AddSurfaceContact accumulates
+// footprint samples; NormalizeSurfaceContact fills the blended grip/roughness/drag/flags.
+SurfaceContact MakeSurfaceContact(Surface s);
+void AddSurfaceContact(SurfaceContact& out, Surface s, double weight);
+void NormalizeSurfaceContact(SurfaceContact& c);
+double SurfaceContactGrip(const SurfaceContact& c, double v_slide);
 // Vertical road detail offset (m) of surface s at a world position: authored texture, kerb lift, seams.
 // Deterministic: the same position always gives the same height (no noise).
 double SurfaceHeightOffset(Surface s, const Vec3& world_pos);
@@ -67,6 +98,21 @@ struct GroundHit {
 	Vec3 normal{0, 1, 0};
 	Surface surface = Surface::Asphalt;
 };
+// Footprint contact grid: 3 rows along the tyre (row 0 = rear, 1 = centre, 2 = front) x 5 columns across
+// the tyre width (column 0 = left, 4 = right). The centre row/column points are the road-height samples.
+constexpr int kFootprintCols = 5;
+constexpr int kFootprintRows = 3;
+constexpr int kFootprintSamples = kFootprintCols * kFootprintRows;
+class World;
+struct FootprintGrid {
+	GroundHit hits[kFootprintSamples];
+};
+// Casts the footprint grid from `from` downward along -up. The footprint axes are `fwd` (tyre forward
+// direction) and `right` (tyre width direction), both horizontal unit vectors.
+void SampleFootprint(World& world, const Vec3& from, const Vec3& up, const Vec3& fwd, const Vec3& right,
+                     double half_width, double radius, double ray_length, FootprintGrid& out);
+// Blends the hits of a footprint grid into one contact (equal area weights; misses are skipped).
+SurfaceContact ContactFromFootprint(const FootprintGrid& grid);
 
 // A penetration between the car body and the world. `normal` points out of
 // the obstacle (the direction the car must move to separate).
@@ -123,6 +169,7 @@ struct WheelState {
 	bool contact = false;
 	Vec3 point, normal{0, 1, 0};
 	Surface surface = Surface::Asphalt;
+	SurfaceContact contact_sample;   // blended footprint inputs: grip curve weights, roughness, drag, road/kerb
 	double fz = 0.0, steer = 0.0;
 	double v_long = 0.0, v_lat = 0.0;
 	double slip_ratio = 0.0, slip_angle = 0.0;
@@ -232,6 +279,8 @@ public:
 		Vec3 point;
 		double fz = 0.0, fx = 0.0, fy = 0.0, slip_ratio = 0.0, slip_angle = 0.0;
 		Surface surface = Surface::Asphalt;
+		bool has_contact = false;   // true when the host supplies contact (Chrono does)
+		SurfaceContact contact_sample;
 	};
 	struct ExternalState {
 		Vec3 origin;

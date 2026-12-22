@@ -36,6 +36,8 @@ namespace
 		{TEXT("MUD"), drift::Surface::Mud},
 		{TEXT("ROCK"), drift::Surface::Rock},
 		{TEXT("PAINT"), drift::Surface::Paint},
+		{TEXT("PAVING"), drift::Surface::Paving},
+		{TEXT("DUST"), drift::Surface::Dust},
 		{TEXT("WALL"), drift::Surface::Concrete},
 		{TEXT("CONCRETE"), drift::Surface::Concrete},
 	};

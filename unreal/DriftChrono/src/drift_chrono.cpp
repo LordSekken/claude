@@ -85,6 +85,10 @@ std::string JsonStr(const std::string& doc, const std::string& key) {
 //    wheel is the highest ground point the round tyre would touch first, among samples up to
 //    0.8 r away: h_i - (r - sqrt(r^2 - d_i^2)). The contact normal then points from that point
 //    towards the wheel centre, so a kerb pushes the wheel back as well as up.
+dc_surface DefaultSurface() {
+    return dc_surface{1.0, 1.0, 2.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0};
+}
+
 class HostTerrain : public ChTerrain {
   public:
     dc_raycast_fn fn = nullptr;
@@ -92,15 +96,21 @@ class HostTerrain : public ChTerrain {
     double radius = 0.3;
     static constexpr double kGrid = 0.05;
     static constexpr double kBand = 3.0;
+    // Current footprint-blended contact per wheel (set by UpdateGround each physics step): the same
+    // contact sample the native DriftCore path builds, so Pac02 friction, drag and FFB agree.
+    ChVector3d wheel_center[4];
+    double wheel_grip[4] = {1.0, 1.0, 1.0, 1.0};
+    bool wheel_has[4] = {false, false, false, false};
 
     struct Cell {
         bool hit = false;
         double h = 0;         // ISO height
         ChVector3d n{0, 0, 1};
-        double grip = 1.0;
+        dc_surface surf = DefaultSurface();
     };
 
     void Clear() { cache_.clear(); }
+    void ClearWheels() { for (bool& b : wheel_has) b = false; }
 
     void GetProperties(const ChVector3d& loc, ChVector3d& point, double& height, ChVector3d& normal,
                        float& friction) const override {
@@ -112,7 +122,7 @@ class HostTerrain : public ChTerrain {
         const double r = radius;
         const ChVector3d C(loc.x(), loc.y(), loc.z() - r);
         const int band = static_cast<int>(std::floor(loc.z() / kBand));
-        double best = 1e9, grip = 1.0, best_h = -1e6;
+        double best = 1e9, best_h = -1e6;
         ChVector3d best_n(0, 0, 1), best_off(0, 0, 0);
         bool any = false;
         static const double kDirs[8][2] = {{1, 0}, {0.7071, 0.7071}, {0, 1}, {-0.7071, 0.7071},
@@ -131,7 +141,6 @@ class HostTerrain : public ChTerrain {
                     best_h = c.h;
                     best_off = ChVector3d(ox, oy, 0);
                     best_n = c.n;
-                    grip = c.grip;
                 }
             }
         }
@@ -150,6 +159,21 @@ class HostTerrain : public ChTerrain {
         }
         height = best_h;
         // Pac02 scales grip by mu_road / 0.8 (its "Coefficient of Friction") and clamps mu to 0.1..1.
+        double grip = 1.0;
+        int nearest = -1;
+        double best_d = 1e9;
+        for (int i = 0; i < 4; ++i) {
+            if (!wheel_has[i]) continue;
+            const double dx = wheel_center[i].x() - C.x(), dy = wheel_center[i].y() - C.y();
+            const double d2 = dx * dx + dy * dy;
+            if (d2 < best_d) { best_d = d2; nearest = i; }
+        }
+        if (nearest >= 0) {
+            grip = wheel_grip[nearest];
+        } else {
+            const Cell c = Bilinear(C.x(), C.y(), band);
+            grip = c.surf.grip;
+        }
         friction = static_cast<float>(std::clamp(0.8 * grip, 0.1, 1.0));
     }
     double GetHeight(const ChVector3d& loc) const override {
@@ -198,20 +222,21 @@ class HostTerrain : public ChTerrain {
         Cell c;
         if (fn) {
             const double top = (band + 1) * kBand + 1.0;
-            double from[3], to[3], p[3], n[3], grip = 1.0;
+            double from[3], to[3], p[3], n[3];
+            dc_surface surf = DefaultSurface();
             Dc(ChVector3d(ix * kGrid, iy * kGrid, top), from);
             Dc(ChVector3d(ix * kGrid, iy * kGrid, band * kBand - 4.0), to);
-            if (fn(ctx, from, to, p, n, &grip)) {
+            if (fn(ctx, from, to, p, n, &surf)) {
                 c.hit = true;
                 c.h = Iso(p).z();
                 c.n = Iso(n);
-                c.grip = grip;
+                c.surf = surf;
             }
         }
         return cache_.emplace(key, c).first->second;
     }
 
-    // Heights blended between the four surrounding cells; normal/grip from the nearest.
+    // Heights blended between the four surrounding cells; normal/surface from the nearest.
     Cell Bilinear(double x, double y, int band) const {
         const double fx = x / kGrid, fy = y / kGrid;
         const int ix = static_cast<int>(std::floor(fx)), iy = static_cast<int>(std::floor(fy));
@@ -229,12 +254,88 @@ class HostTerrain : public ChTerrain {
             if (w[k] > best_w) {
                 best_w = w[k];
                 out.n = c[k]->n;
-                out.grip = c[k]->grip;
+                out.surf = c[k]->surf;
             }
         }
         if (wsum <= 1e-9) return out;
         out.h /= wsum;
         out.hit = true;
+        return out;
+    }
+
+  public:
+    struct Mix {
+        double grip = 0.0, grip_dynamic = 0.0, slip_speed = 0.0, roughness = 0.0, drag = 0.0;
+        double road = 0.0, kerb = 0.0, loose = 0.0, wsum = 0.0, best_w = -1.0;
+        int surface = 0;
+    };
+
+    // Bilinear mix of the four cells' contact samples around (x, y). Values are weighted sums
+    // (divide by wsum for averages).
+    Mix MixAt(double x, double y, int band) const {
+        const double fx = x / kGrid, fy = y / kGrid;
+        const int ix = static_cast<int>(std::floor(fx)), iy = static_cast<int>(std::floor(fy));
+        const double tx = fx - ix, ty = fy - iy;
+        const Cell cells[4] = {CellAt(ix, iy, band), CellAt(ix + 1, iy, band), CellAt(ix, iy + 1, band),
+                               CellAt(ix + 1, iy + 1, band)};
+        const double w[4] = {(1 - tx) * (1 - ty), tx * (1 - ty), (1 - tx) * ty, tx * ty};
+        Mix m;
+        for (int k = 0; k < 4; ++k) {
+            if (!cells[k].hit || w[k] <= 0.0) continue;
+            const dc_surface& s = cells[k].surf;
+            m.grip += s.grip * w[k];
+            m.grip_dynamic += s.grip_dynamic * w[k];
+            m.slip_speed += s.slip_speed * w[k];
+            m.roughness += s.roughness * w[k];
+            m.drag += s.drag * w[k];
+            m.road += s.road * w[k];
+            m.kerb += s.kerb * w[k];
+            m.loose += s.loose * w[k];
+            m.wsum += w[k];
+            if (w[k] > m.best_w) { m.best_w = w[k]; m.surface = s.surface; }
+        }
+        return m;
+    }
+
+    // Blends the 5 x 3 tyre footprint grid over the terrain cache. This is the Chrono-side twin of
+    // DriftCore's SampleFootprint/ContactFromFootprint: equal area weights, grip evaluated at v_slide.
+    dc_surface SampleFootprint(const ChVector3d& center, const ChVector3d& fwd, const ChVector3d& left,
+                               double wheel_radius, double half_width, double v_slide, int band) const {
+        double sum = 0.0, grip = 0.0, grip_dyn = 0.0, slip = 0.0, rough = 0.0, drag = 0.0;
+        double road = 0.0, kerb = 0.0, loose = 0.0, best_w = -1.0;
+        int surface = 0;
+        for (int row = 0; row < 3; ++row) {
+            const double dz = (row - 1) * (wheel_radius * 0.3);
+            for (int col = 0; col < 5; ++col) {
+                const double dx = (col - 2) * (half_width * 0.5);
+                const ChVector3d p = center + left * dx + fwd * dz;
+                const Mix m = MixAt(p.x(), p.y(), band);
+                if (m.wsum <= 1e-9) continue;
+                sum += m.wsum;
+                grip += m.grip;
+                grip_dyn += m.grip_dynamic;
+                slip += m.slip_speed;
+                rough += m.roughness;
+                drag += m.drag;
+                road += m.road;
+                kerb += m.kerb;
+                loose += m.loose;
+                if (m.best_w > best_w) { best_w = m.best_w; surface = m.surface; }
+            }
+        }
+        if (sum <= 1e-9) return DefaultSurface();
+        dc_surface out;
+        const double static_grip = grip / sum;
+        out.grip_dynamic = grip_dyn / sum;
+        out.slip_speed = slip / sum;
+        const double k = out.slip_speed > 1e-4 ? std::clamp(v_slide / out.slip_speed, 0.0, 1.0) : 1.0;
+        out.grip = static_grip + (out.grip_dynamic - static_grip) * k;
+        out.roughness = rough / sum;
+        out.drag = drag / sum;
+        out.road = road / sum;
+        out.kerb = kerb / sum;
+        out.loose = loose / sum;
+        out.surface = surface;
         return out;
     }
 };
@@ -294,6 +395,10 @@ struct dc_car {
     unsigned int contact_acc = 0;
     std::vector<Contact> contacts;
     std::shared_ptr<ChLinkLockLinActuator> rack;
+    // Footprint-blended surface contact per wheel, computed before each 1 ms step and reused for Pac02
+    // friction, ground drag and the state returned to the host/FFB.
+    dc_surface ground[4] = {DefaultSurface(), DefaultSurface(), DefaultSurface(), DefaultSurface()};
+    bool ground_valid[4] = {false, false, false, false};
     double last_us = 0;
 };
 
@@ -303,6 +408,39 @@ std::shared_ptr<ChWheel> WheelAt(const dc_car* c, int i) {
 }
 
 ChFrame<> ChassisRef(const dc_car* c) { return c->veh->GetChassisBody()->GetFrameRefToAbs(); }
+
+// Samples the 5 x 3 footprint grid around each wheel against the cached host terrain. The wheel's
+// sliding speed picks its point on the surface grip curve, just like DriftCore's TireForce.
+void UpdateGround(dc_car* c) {
+    auto body = c->veh->GetChassisBody();
+    const ChVector3d up = body->GetRot().GetAxisZ();
+    const ChVector3d chassis_fwd = body->GetRot().GetAxisX();
+    const ChVector3d chassis_left = body->GetRot().GetAxisY();
+    for (int i = 0; i < 4; ++i) {
+        auto wh = WheelAt(c, i);
+        auto sp = wh->GetSpindle();
+        auto tire = wh->GetTire();
+        const double r = tire ? tire->GetRadius() : 0.3;
+        const ChVector3d center = sp->GetPos();
+        ChVector3d fwd = Vcross(sp->GetRot().GetAxisY(), up);
+        if (fwd.Length() < 1e-6) fwd = chassis_fwd; else fwd.Normalize();
+        if (Vdot(fwd, chassis_fwd) < 0.0) fwd = -fwd;
+        ChVector3d left = Vcross(up, fwd);
+        if (left.Length() < 1e-6) left = chassis_left; else left.Normalize();
+        const double omega = Vdot(sp->GetAngVelParent() - body->GetAngVelParent(), chassis_left);
+        const double vlong = Vdot(sp->GetPosDt(), fwd);
+        const double vlat = Vdot(sp->GetPosDt(), left);
+        const double slide_x = omega * r - vlong;
+        const double v_slide = std::sqrt(slide_x * slide_x + vlat * vlat);
+        const int band = static_cast<int>(std::floor((center.z() + r) / HostTerrain::kBand));
+        const double half_width = 0.115;   // same default wheel half-width as DriftCore's footprint
+        c->ground[i] = c->terrain.SampleFootprint(center, fwd, left, r, half_width, v_slide, band);
+        c->ground_valid[i] = true;
+        c->terrain.wheel_center[i] = center;
+        c->terrain.wheel_grip[i] = c->ground[i].grip;
+        c->terrain.wheel_has[i] = true;
+    }
+}
 
 // Steering-column torque (N m, + = turns the rim right). Each front tyre's force and moment (at the
 // wheel centre, normal load included) taken about that wheel's kingpin axis (lower -> upper ball
@@ -348,24 +486,45 @@ double ColumnTorque(dc_car* c) {
 void ApplyContacts(dc_car* c) {
     auto body = c->veh->GetChassisBody();
     body->EmptyAccumulator(c->contact_acc);
-    if (c->contacts.empty()) return;
-    const ChFrame<> ref = ChassisRef(c);
-    // ~6 Hz on the car's mass, near-critical damping, shared between simultaneous contacts.
-    const double k = c->mass * std::pow(CH_2PI * 6.0, 2) / c->contacts.size();
-    const double damp = 2.0 * std::sqrt(k * c->mass / c->contacts.size()) * 0.7;
-    for (const Contact& ct : c->contacts) {
-        const ChVector3d p = ref.TransformPointLocalToParent(ct.local);
-        const double pen = ct.depth - Vdot(p - ct.p0, ct.n);
-        if (pen <= 0) continue;
-        const ChVector3d v = body->GetPosDt() + Vcross(body->GetAngVelParent(), p - body->GetPos()) - ct.other_vel;
-        const double vn = Vdot(v, ct.n);
-        const double share = ct.other_mass > 0 ? ct.other_mass / (ct.other_mass + c->mass) : 1.0;
-        const double fn = std::max(0.0, share * (k * pen - damp * vn));
-        ChVector3d f = ct.n * fn;
-        ChVector3d vt = v - ct.n * vn;
-        const double vts = vt.Length();
-        if (vts > 1e-3) f -= vt / vts * std::min(0.4 * fn, damp * vts);
-        body->AccumulateForce(c->contact_acc, f, p, false);
+    if (!c->contacts.empty()) {
+        const ChFrame<> ref = ChassisRef(c);
+        // ~6 Hz on the car's mass, near-critical damping, shared between simultaneous contacts.
+        const double k = c->mass * std::pow(CH_2PI * 6.0, 2) / c->contacts.size();
+        const double damp = 2.0 * std::sqrt(k * c->mass / c->contacts.size()) * 0.7;
+        for (const Contact& ct : c->contacts) {
+            const ChVector3d p = ref.TransformPointLocalToParent(ct.local);
+            const double pen = ct.depth - Vdot(p - ct.p0, ct.n);
+            if (pen <= 0) continue;
+            const ChVector3d v = body->GetPosDt() + Vcross(body->GetAngVelParent(), p - body->GetPos()) - ct.other_vel;
+            const double vn = Vdot(v, ct.n);
+            const double share = ct.other_mass > 0 ? ct.other_mass / (ct.other_mass + c->mass) : 1.0;
+            const double fn = std::max(0.0, share * (k * pen - damp * vn));
+            ChVector3d f = ct.n * fn;
+            ChVector3d vt = v - ct.n * vn;
+            const double vts = vt.Length();
+            if (vts > 1e-3) f -= vt / vts * std::min(0.4 * fn, damp * vts);
+            body->AccumulateForce(c->contact_acc, f, p, false);
+        }
+    }
+    // Surface drag: the footprint contact's drag coefficient on the wheel load, applied once along the
+    // wheel's forward axis (loose/dusty ground slows the car separately from the tyre's grip).
+    const ChVector3d up = body->GetRot().GetAxisZ();
+    for (int i = 0; i < 4; ++i) {
+        if (!c->ground_valid[i] || c->ground[i].drag <= 0.0) continue;
+        auto wh = WheelAt(c, i);
+        auto tire = wh->GetTire();
+        if (!tire) continue;
+        const TerrainForce tf = tire->ReportTireForce(&c->terrain);
+        const double fz = Vdot(tf.force, up);
+        if (fz <= 1.0) continue;
+        ChVector3d fwd = Vcross(wh->GetSpindle()->GetRot().GetAxisY(), up);
+        if (fwd.Length() < 1e-6) continue;
+        fwd.Normalize();
+        const ChVector3d p = tf.point;
+        const ChVector3d v = body->GetPosDt() + Vcross(body->GetAngVelParent(), p - body->GetPos());
+        const double vlong = Vdot(v, fwd);
+        if (std::fabs(vlong) < 1e-4) continue;
+        body->AccumulateForce(c->contact_acc, -fwd * std::copysign(c->ground[i].drag * fz, vlong), p, false);
     }
 }
 }  // namespace
@@ -531,8 +690,10 @@ DC_API dc_car* dc_create(const char* car_root, const char* car_id, char* err, in
 DC_API void dc_destroy(dc_car* car) { delete car; }
 
 DC_API void dc_set_ground(dc_car* car, dc_raycast_fn fn, void* ctx) {
+    if (car->terrain.fn != fn || car->terrain.ctx != ctx) car->terrain.Clear();
     car->terrain.fn = fn;
     car->terrain.ctx = ctx;
+    car->terrain.ClearWheels();
 }
 
 DC_API void dc_reset(dc_car* car, const double origin[3], const double rot[9]) {
@@ -556,6 +717,8 @@ DC_API void dc_reset(dc_car* car, const double origin[3], const double rot[9]) {
     car->accumulator = 0;
     car->contacts.clear();
     car->have_last_in = false;
+    car->terrain.ClearWheels();
+    for (bool& g : car->ground_valid) g = false;
     // A reset is fresh tyres: tread and core back to their start temperature (DriftLab Pac02 heat model).
     for (int i = 0; i < 4; ++i) {
         if (auto t = std::dynamic_pointer_cast<ChPac02Tire>(WheelAt(car, i)->GetTire())) t->ResetTemperature();
@@ -645,6 +808,7 @@ DC_API int dc_step(dc_car* car, double dt, const dc_controls* ctl, const dc_cont
             if (axle->m_brake_left) axle->m_brake_left->Synchronize(t, rear);
             if (axle->m_brake_right) axle->m_brake_right->Synchronize(t, rear);
         }
+        UpdateGround(car);
         ApplyContacts(car);
         car->veh->Advance(kStep);
         if (car->rack) rack_sum += -car->rack->GetReaction2().force.x();
@@ -657,6 +821,7 @@ DC_API int dc_step(dc_car* car, double dt, const dc_controls* ctl, const dc_cont
         car->accumulator -= kStep;
         ++steps;
     }
+    if (steps) UpdateGround(car);   // post-step footprint contact for the host/FFB output
     if (steps) car->rack_avg = rack_sum / steps;   // the frame's mean: what a wheel can render
     if (steps) car->torque_avg = torque_sum / steps;
     car->last_in = target;
@@ -703,6 +868,14 @@ DC_API void dc_get_state(const dc_car* car, dc_state* s) {
             w.slip_ratio = tire->GetLongitudinalSlip();
             w.slip_angle = -tire->GetSlipAngle();
         }
+        const dc_surface& g = car->ground[i];
+        w.surface_grip = g.grip;
+        w.surface_roughness = g.roughness;
+        w.surface_drag = g.drag;
+        w.surface_road = g.road;
+        w.surface_kerb = g.kerb;
+        w.surface_loose = g.loose;
+        w.surface = g.surface;
     }
     s->rpm = car->veh->GetEngine()->GetMotorSpeed() * 60.0 / CH_2PI;
     s->gear = car->neutral ? 0 : car->veh->GetTransmission()->GetCurrentGear();

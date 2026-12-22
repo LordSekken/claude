@@ -23,14 +23,29 @@
 extern "C" {
 #endif
 
-#define DC_VERSION 2
+#define DC_VERSION 3
 
 typedef struct dc_car dc_car;
 
-/* Ground under a point: cast from `from` to `to`; on a hit fill point/normal and the
-   surface grip factor (1 = dry tarmac) and return 1, else return 0. */
+/* Surface contact sample at a ray hit. Grip is the surface's contact-patch friction curve, roughness is
+   the bump texture amplitude (m), drag is the longitudinal drag coefficient on the wheel load. `surface`
+   is DriftCore's Surface enum index of the dominant surface (for display/FX only). */
+typedef struct dc_surface {
+    double grip;          /* static grip multiplier (standing contact) */
+    double grip_dynamic;  /* sliding grip multiplier (reached at slip_speed) */
+    double slip_speed;    /* m/s of contact-patch slip to reach grip_dynamic */
+    double roughness;     /* m, texture amplitude fed to the bump and FFB */
+    double drag;          /* longitudinal drag coefficient: force = drag * Fz */
+    double road;          /* 1 on road, 0 off road */
+    double kerb;          /* 1 kerb, 0 other */
+    double loose;         /* 1 loose/dusty ground, 0 otherwise */
+    int surface;          /* DriftCore Surface enum index */
+} dc_surface;
+
+/* Ground under a point: cast from `from` to `to`; on a hit fill point/normal and the surface
+   contact sample, and return 1, else return 0. */
 typedef int (*dc_raycast_fn)(void* ctx, const double from[3], const double to[3], double point[3], double normal[3],
-                             double* grip);
+                             dc_surface* surface);
 
 /* A penetration of the car body found by the host this frame (walls, other cars). */
 typedef struct dc_contact {
@@ -61,6 +76,14 @@ typedef struct dc_wheel {
     double fz, fx, fy;      /* tyre forces, N (fx + = forward, fy + = right) */
     double slip_ratio;
     double slip_angle;      /* rad */
+    /* Footprint-blended surface contact at this wheel (same inputs as DriftCore's native path). */
+    double surface_grip;      /* grip multiplier at this wheel's sliding speed */
+    double surface_roughness; /* m, blended bump texture amplitude */
+    double surface_drag;      /* blended longitudinal drag coefficient */
+    double surface_road;      /* 0..1 share of footprint on road */
+    double surface_kerb;      /* 0..1 share on kerb */
+    double surface_loose;     /* 0..1 share on loose/dusty ground */
+    int surface;              /* dominant DriftCore Surface enum index */
 } dc_wheel;
 
 typedef struct dc_state {

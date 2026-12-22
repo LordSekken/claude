@@ -8,24 +8,37 @@
 #include "drift_chrono.h"
 
 namespace {
-int Flat(void*, const double from[3], const double to[3], double p[3], double n[3], double* grip) {
+void FillSurface(dc_surface* s, double grip) {
+    s->grip = grip;
+    s->grip_dynamic = grip;
+    s->slip_speed = 2.0;
+    s->roughness = 0.0;
+    s->drag = 0.0;
+    s->road = 1.0;
+    s->kerb = 0.0;
+    s->loose = 0.0;
+    s->surface = 0;
+}
+
+int Flat(void*, const double from[3], const double to[3], double p[3], double n[3], dc_surface* surface) {
     if (from[1] < 0 || to[1] > 0) return 0;
     const double t = from[1] / (from[1] - to[1]);
     for (int i = 0; i < 3; ++i) p[i] = from[i] + (to[i] - from[i]) * t;
     n[0] = 0, n[1] = 1, n[2] = 0;
-    *grip = 1.0;
+    FillSurface(surface, 1.0);
     return 1;
 }
 
 // Flat ground with a 15 cm kerb (vertical step) for z < kKerbZ.
 constexpr double kKerbZ = -25.0;
-int Kerb(void*, const double from[3], const double to[3], double p[3], double n[3], double* grip) {
+int Kerb(void*, const double from[3], const double to[3], double p[3], double n[3], dc_surface* surface) {
     const double h = from[2] < kKerbZ ? 0.15 : 0.0;
     if (from[1] < h || to[1] > h) return 0;
     const double t = (from[1] - h) / (from[1] - to[1]);
     for (int i = 0; i < 3; ++i) p[i] = from[i] + (to[i] - from[i]) * t;
     n[0] = 0, n[1] = 1, n[2] = 0;
-    *grip = 1.0;
+    FillSurface(surface, 1.0);
+    if (from[2] < kKerbZ) { surface->kerb = 1.0; surface->surface = 1; }
     return 1;
 }
 
@@ -100,6 +113,60 @@ int main(int argc, char** argv) {
     std::printf("  front slip angle in the right turn: FL %+.2f FR %+.2f deg\n", s.wheel[0].slip_angle * 57.3, s.wheel[1].slip_angle * 57.3);
     Check(s.wheel[0].slip_angle < -0.005, "slip angle in DriftCore's sign (+ = travelling right of the wheel)");
     Check(s.wheel[0].fy > 500, "front tyre lateral force points right (into the turn)");
+    std::printf("  wheel contact sample: grip %.2f roughness %.3f m drag %.2f road %.2f kerb %.2f\n", s.wheel[0].surface_grip,
+                s.wheel[0].surface_roughness, s.wheel[0].surface_drag, s.wheel[0].surface_road, s.wheel[0].surface_kerb);
+    Check(s.wheel[0].surface_grip > 0.9 && s.wheel[0].surface_road > 0.9, "wheel carries the contact sample (grip/road)");
+
+    // Footprint contact sample on a split surface: one side of the car (DriftCore +x, right) is dust
+    // with asphalt grip and separate drag/roughness; the left side is flat asphalt. Chrono's state
+    // must carry the blended contact (drag/roughness/loose on the right wheels only).
+    {
+        struct SideCtx { double drag; };
+        struct Split {
+            static int Ground(void* ctx, const double from[3], const double to[3], double p[3], double n[3], dc_surface* s) {
+                if (!Flat(nullptr, from, to, p, n, s)) return 0;
+                if (p[0] > 0.3) {
+                    const double drag = ctx ? static_cast<SideCtx*>(ctx)->drag : 0.25;
+                    s->grip = 1.0; s->grip_dynamic = 1.0; s->slip_speed = 2.0;
+                    s->roughness = 0.005; s->drag = drag; s->road = 0.0; s->kerb = 0.0; s->loose = 1.0; s->surface = 13;
+                }
+                return 1;
+            }
+        };
+        SideCtx dust{0.25};
+        dc_set_ground(car, Split::Ground, &dust);
+        dc_reset(car, origin, rot);
+        c = {0, 0.3, 0, 0, 1, 1};
+        for (int i = 0; i < 80; ++i) dc_step(car, 0.01, &c, nullptr, 0);
+        dc_get_state(car, &s);
+        std::printf("  split contact: FL drag %.2f loose %.2f | FR drag %.2f loose %.2f rough %.3f | RL drag %.2f | RR drag %.2f\n",
+                    s.wheel[0].surface_drag, s.wheel[0].surface_loose, s.wheel[1].surface_drag, s.wheel[1].surface_loose,
+                    s.wheel[1].surface_roughness, s.wheel[2].surface_drag, s.wheel[3].surface_drag);
+        Check(s.wheel[0].surface_drag < 0.01 && s.wheel[2].surface_drag < 0.01, "left wheels on asphalt keep zero drag");
+        Check(s.wheel[1].surface_drag > 0.5 * 0.25 && s.wheel[3].surface_drag > 0.5 * 0.25, "right wheels carry dust drag");
+        Check(s.wheel[1].surface_loose > 0.5 && s.wheel[0].surface_loose < 0.05, "loose share follows the footprint contact");
+        std::printf("  right front contact: roughness %.3f m, grip %.2f\n", s.wheel[1].surface_roughness, s.wheel[1].surface_grip);
+        Check(s.wheel[1].surface_roughness > 0.002 && s.wheel[1].surface_grip > 0.9, "roughness is separate from grip");
+        // Drag is applied by Chrono on its side too: same grip, same throttle, dust side drag 0.25
+        // must make the car slower than the same split with drag 0.
+        auto run_two_seconds = [&](double drag) {
+            // Roll off the line on flat asphalt, then put the right wheels on dust for the second second.
+            dc_set_ground(car, Flat, nullptr);
+            dc_reset(car, origin, rot);
+            c = {0, 1.0, 0, 0, 1, 1};
+            for (int i = 0; i < 100; ++i) dc_step(car, 0.01, &c, nullptr, 0);
+            SideCtx ctx{drag};
+            dc_set_ground(car, Split::Ground, &ctx);
+            for (int i = 0; i < 100; ++i) dc_step(car, 0.01, &c, nullptr, 0);
+            dc_get_state(car, &s);
+            return Speed(s);
+        };
+        const double v_dust = run_two_seconds(0.25);
+        const double v_clean = run_two_seconds(0.0);
+        std::printf("  split drag: dust %.2f m/s vs no drag %.2f m/s after 2 s\n", v_dust, v_clean);
+        Check(v_clean - v_dust > 0.3, "Chrono applies the contact drag to the longitudinal slowdown");
+        dc_set_ground(car, Flat, nullptr);
+    }
 
     // Smoothness: cruising straight at ~30 km/h, the rack force and the front wheel positions must
     // be steady sample to sample (the owner's wheel buzzed: the iterative solver's joint forces were noisy).

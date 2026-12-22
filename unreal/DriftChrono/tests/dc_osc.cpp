@@ -7,12 +7,20 @@
 #include <cstdlib>
 #include "drift_chrono.h"
 
-static int Flat(void*, const double f[3], const double t[3], double p[3], double n[3], double* grip) {
+static int Flat(void*, const double f[3], const double t[3], double p[3], double n[3], dc_surface* surface) {
     if (f[1] < 0.0 || t[1] > 0.0) return 0;
     const double a = f[1] / (f[1] - t[1]);
     for (int i = 0; i < 3; ++i) p[i] = f[i] + (t[i] - f[i]) * a;
     n[0] = 0; n[1] = 1; n[2] = 0;
-    *grip = 1.0;
+    surface->grip = 1.0;
+    surface->grip_dynamic = 1.0;
+    surface->slip_speed = 2.0;
+    surface->roughness = 0.0;
+    surface->drag = 0.0;
+    surface->road = 1.0;
+    surface->kerb = 0.0;
+    surface->loose = 0.0;
+    surface->surface = 0;
     return 1;
 }
 

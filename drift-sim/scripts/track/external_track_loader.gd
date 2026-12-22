@@ -11,7 +11,8 @@ extends RefCounted
 const SURFACE_KEYS := [
 	["WALL", "wall"], ["BARRIER", "wall"], ["FENCE", "wall"], ["GUARD", "wall"],
 	["KERB", "kerb"], ["CURB", "kerb"], ["GRASS", "grass"], ["SAND", "sand"],
-	["GRAVEL", "gravel"], ["DIRT", "dirt"], ["CONCRETE", "concrete"],
+	["GRAVEL", "gravel"], ["DIRT", "dirt"], ["DUST", "dust"], ["CONCRETE", "concrete"],
+	["PAVING", "paving"], ["PAINT", "paint"],
 	["ROAD", "asphalt"], ["ASPHALT", "asphalt"], ["TARMAC", "asphalt"], ["PIT", "asphalt"],
 ]
 

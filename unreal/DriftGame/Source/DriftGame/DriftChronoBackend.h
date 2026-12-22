@@ -11,6 +11,7 @@
 
 class FDriftUnrealWorld;
 struct dc_car;
+struct dc_surface;
 
 class FDriftChrono
 {
@@ -36,5 +37,5 @@ private:
 	double LastMs = 0.0;
 	std::vector<drift::BodyContact> Contacts;
 
-	static int Raycast(void* Ctx, const double From[3], const double To[3], double Point[3], double Normal[3], double* Grip);
+	static int Raycast(void* Ctx, const double From[3], const double To[3], double Point[3], double Normal[3], dc_surface* Out);
 };

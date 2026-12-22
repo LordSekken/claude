@@ -15,7 +15,8 @@ extends RefCounted
 
 const CELL := 150.0
 const UE_WORD := {"asphalt": "ROAD", "kerb": "KERB", "grass": "GRASS", "sand": "SAND",
-	"gravel": "GRAVEL", "dirt": "DIRT", "concrete": "CONCRETE", "wall": "WALL"}
+	"gravel": "GRAVEL", "dirt": "DIRT", "concrete": "CONCRETE", "wall": "WALL",
+	"dust": "DUST", "paving": "PAVING", "paint": "PAINT"}
 
 
 ## track_path: a .kn5 (that one model) or an AC track folder (every model of a layout, from

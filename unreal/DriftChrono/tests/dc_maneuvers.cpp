@@ -27,12 +27,20 @@ constexpr double kG = 9.81;
 constexpr double kDeg = 57.29578;
 constexpr double kDt = 0.01;   // host frame, like the game at 100 fps
 
-int Flat(void*, const double from[3], const double to[3], double p[3], double n[3], double* grip) {
+int Flat(void*, const double from[3], const double to[3], double p[3], double n[3], dc_surface* surface) {
     if (from[1] < 0 || to[1] > 0) return 0;
     const double t = from[1] / (from[1] - to[1]);
     for (int i = 0; i < 3; ++i) p[i] = from[i] + (to[i] - from[i]) * t;
     n[0] = 0, n[1] = 1, n[2] = 0;
-    *grip = 1.0;
+    surface->grip = 1.0;
+    surface->grip_dynamic = 1.0;
+    surface->slip_speed = 2.0;
+    surface->roughness = 0.0;
+    surface->drag = 0.0;
+    surface->road = 1.0;
+    surface->kerb = 0.0;
+    surface->loose = 0.0;
+    surface->surface = 0;
     return 1;
 }
 

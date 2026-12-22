@@ -127,7 +127,7 @@ FDriftChrono::~FDriftChrono()
 	}
 }
 
-int FDriftChrono::Raycast(void* Ctx, const double From[3], const double To[3], double Point[3], double Normal[3], double* Grip)
+int FDriftChrono::Raycast(void* Ctx, const double From[3], const double To[3], double Point[3], double Normal[3], dc_surface* Out)
 {
 	FDriftChrono* Self = static_cast<FDriftChrono*>(Ctx);
 	if (!Self->World)
@@ -141,7 +141,17 @@ int FDriftChrono::Raycast(void* Ctx, const double From[3], const double To[3], d
 	}
 	ToArr(Hit.point, Point);
 	ToArr(Hit.normal, Normal);
-	*Grip = drift::GetSurfaceInfo(Hit.surface).grip;
+	// Same per-surface contact sample the native DriftCore footprint uses: grip curve, roughness, drag.
+	const drift::SurfaceSampleInfo SI = drift::GetSurfaceSample(Hit.surface);
+	Out->grip = SI.grip;
+	Out->grip_dynamic = SI.dynamic_grip;
+	Out->slip_speed = SI.slip_speed;
+	Out->roughness = SI.roughness;
+	Out->drag = SI.drag;
+	Out->road = SI.road;
+	Out->kerb = SI.kerb;
+	Out->loose = SI.loose;
+	Out->surface = static_cast<int>(Hit.surface);
 	return 1;
 }
 
@@ -215,12 +225,18 @@ void FDriftChrono::Step(double Dt, drift::Vehicle& Vehicle, FDriftUnrealWorld& I
 		X.fy = W.fy;
 		X.slip_ratio = W.slip_ratio;
 		X.slip_angle = W.slip_angle;
-		// Front surfaces for the FFB effects (kerb rumble); Chrono only got a grip factor.
-		if (I < 2 && W.contact)
-		{
-			const drift::Vec3 P = FromArr(W.point);
-			X.surface = InWorld.Raycast(P + drift::Vec3(0, 0.3, 0), P - drift::Vec3(0, 0.3, 0)).surface;
-		}
+		// Chrono hands back the same footprint-blended contact sample the native path builds: grip
+		// (at this wheel's slide speed), roughness, drag, road/kerb/loose shares and dominant surface.
+		const int SurfIdx = FMath::Clamp(W.surface, 0, static_cast<int>(drift::Surface::Count) - 1);
+		X.surface = static_cast<drift::Surface>(SurfIdx);
+		X.has_contact = true;
+		X.contact_sample.grip = W.surface_grip;
+		X.contact_sample.roughness = W.surface_roughness;
+		X.contact_sample.drag = W.surface_drag;
+		X.contact_sample.road = W.surface_road;
+		X.contact_sample.kerb = W.surface_kerb;
+		X.contact_sample.loose = W.surface_loose;
+		X.contact_sample.dominant = SurfIdx;
 	}
 	E.rpm = S.rpm;
 	E.rack_force = S.rack_force;
