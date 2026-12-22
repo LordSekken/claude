@@ -1,5 +1,6 @@
 // DriftCore behaviour tests: a flat world (optionally with a wall) stands in
 // for Unreal, and each test drives the car the way a player would.
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <fstream>
@@ -9,7 +10,9 @@
 #include <utility>
 #include <vector>
 
+#include "drift/AudioSynth.h"
 #include "drift/CarSpec.h"
+#include "drift/EngineModel.h"
 #include "drift/Vehicle.h"
 
 using namespace drift;
@@ -1169,9 +1172,256 @@ void TestFfbCrestLightens() {
 	CHECK(ffb_at_min < base_ffb * 0.8, "steering lightens over the crest: %.3f -> %.3f", base_ffb, ffb_at_min);
 	ResetSurfaceModel();
 }
+
+// --- Engine model + sound synthesis -----------------------------------------------
+
+double Goertzel(const std::vector<float>& X, int StartFrame, int Frames, double Fs, double Freq)
+{
+	const double W = 2.0 * 3.14159265358979323846 * Freq / Fs;
+	const double Coeff = 2.0 * std::cos(W);
+	double S1 = 0.0, S2 = 0.0;
+	for (int I = 0; I < Frames; ++I) {
+		const double S0 = static_cast<double>(X[static_cast<size_t>(2 * (StartFrame + I))]) + Coeff * S1 - S2;
+		S2 = S1;
+		S1 = S0;
+	}
+	return S1 * S1 + S2 * S2 - Coeff * S1 * S2;
+}
+
+void TestEngineModel()
+{
+	CarSpec Car;
+	std::string Err;
+	CHECK(CarSpec::FromJson("{\"cylinders\": 8, \"turbo\": true}", Car, &Err), "parses engine fields: %s", Err.c_str());
+	CHECK(Car.cylinders == 8 && Car.turbo, "car spec engine fields: %d cyl turbo=%d", Car.cylinders, static_cast<int>(Car.turbo));
+
+	EngineSpec Spec;
+	Spec.cylinders = 4;
+	Spec.firing_order[0] = 1; Spec.firing_order[1] = 3; Spec.firing_order[2] = 4; Spec.firing_order[3] = 2;
+	Spec.displacement_l = 2.0;
+	Spec.limiter_rpm = 7500.0;
+	EngineModel M;
+	M.Configure(Spec);
+	CHECK(M.Spec().cylinders == 4, "model config: %d cylinders", M.Spec().cylinders);
+
+	// Firing order 1-3-4-2 (0-based 0,2,3,1) and 720 degree spacing at 3000 rpm.
+	EngineInputs Cruise{3000.0, 1.0, 1.0, 0.0, false};
+	const double Dt = (120.0 / 3000.0) / 400.0;
+	M.Reset();
+	std::vector<int> Seq;
+	int PrevSlot = -1;
+	for (int I = 0; I < 800; ++I) {
+		M.Advance(Dt, Cruise);
+		const EngineOutput& O = M.Output();
+		if (O.firing_slot != PrevSlot) {
+			PrevSlot = O.firing_slot;
+			Seq.push_back(O.firing_cylinder);
+		}
+	}
+	bool OrderOk = Seq.size() >= 8;
+	const int Want[4] = {0, 2, 3, 1};
+	for (int I = 0; I < 8 && OrderOk; ++I) {
+		if (Seq[static_cast<size_t>(I)] != Want[I % 4]) OrderOk = false;
+	}
+	CHECK(OrderOk, "firing order follows 1-3-4-2: size %d first %d %d %d %d", static_cast<int>(Seq.size()),
+		Seq.size() > 0 ? Seq[0] : -1, Seq.size() > 1 ? Seq[1] : -1, Seq.size() > 2 ? Seq[2] : -1, Seq.size() > 3 ? Seq[3] : -1);
+	CHECK(std::fabs(M.Output().firing_hz - 100.0) < 0.5, "firing frequency at 3000 rpm: %.2f Hz", M.Output().firing_hz);
+
+	EngineInputs Redline{7500.0, 1.0, 1.0, 1.0, false};
+	M.Reset();
+	M.Advance(0.004, Redline);
+	CHECK(std::fabs(M.Output().firing_hz - 250.0) < 0.01, "firing frequency at 7500 rpm: %.2f Hz (expect 250)", M.Output().firing_hz);
+	CHECK(std::fabs(M.Output().cycle_phase - 0.25) < 0.01, "crank advances 720 deg cycle at 7500 rpm: phase %.4f", M.Output().cycle_phase);
+
+	// Sweep one cycle and record collector/pulse/torque extremes.
+	auto Sweep = [&](const EngineInputs& In, double& PkColl, double& PkCyl, double& TqMin, double& TqMax, double& MeanTq, double& A4) {
+		EngineInputs Hold = In;
+		Hold.rpm = 3000.0;
+		M.Reset();
+		const double Cycle = 120.0 / Hold.rpm;
+		PkColl = PkCyl = 0.0; TqMin = 1e9; TqMax = -1e9;
+		for (int I = 0; I < 720; ++I) {
+			M.Advance(Cycle / 720.0, Hold);
+			const EngineOutput& O = M.Output();
+			PkColl = std::max(PkColl, O.collector_pulse);
+			for (int C = 0; C < 4; ++C) PkCyl = std::max(PkCyl, O.cylinder_pulse[C]);
+			TqMin = std::min(TqMin, O.torque);
+			TqMax = std::max(TqMax, O.torque);
+		}
+		M.UpdateHarmonics(Hold, 12);
+		MeanTq = M.Output().mean_torque;
+		A4 = M.Output().harmonic_amp[4];
+	};
+
+	double IdleColl, IdleCyl, IdleMin, IdleMax, IdleMean, IdleA4;
+	double FullColl, FullCyl, FullMin, FullMax, FullMean, FullA4;
+	double BoostColl, BoostCyl, BoostMin, BoostMax, BoostMean, BoostA4;
+	double CutColl, CutCyl, CutMin, CutMax, CutMean, CutA4;
+	double NaColl, NaCyl, NaMin, NaMax, NaMean, NaA4;
+	Sweep(EngineInputs{900.0, 0.05, 0.05, 0.0, false}, IdleColl, IdleCyl, IdleMin, IdleMax, IdleMean, IdleA4);
+	Sweep(EngineInputs{3000.0, 1.0, 1.0, 0.8, false}, FullColl, FullCyl, FullMin, FullMax, FullMean, FullA4);
+	Sweep(EngineInputs{3000.0, 1.0, 1.0, 0.0, false}, NaColl, NaCyl, NaMin, NaMax, NaMean, NaA4);
+	Sweep(EngineInputs{3000.0, 1.0, 1.0, 1.5, false}, BoostColl, BoostCyl, BoostMin, BoostMax, BoostMean, BoostA4);
+	Sweep(EngineInputs{3000.0, 1.0, 1.0, 0.8, true}, CutColl, CutCyl, CutMin, CutMax, CutMean, CutA4);
+
+	std::printf("  engine: idle pulse %.2f torque %.0f | WOT+0.8bar pulse %.2f torque %.0f ripple %.0f..%.0f | cut pulse %.2f torque %.0f\n",
+		IdleColl, IdleMean, FullColl, FullMean, FullMin, FullMax, CutColl, CutMean);
+	CHECK(FullColl > IdleColl * 2.0, "load raises exhaust pulses: idle %.3f -> WOT %.3f", IdleColl, FullColl);
+	CHECK(FullCyl > IdleCyl * 1.2, "per-cylinder pulse rises with load: %.3f -> %.3f", IdleCyl, FullCyl);
+	CHECK(BoostColl > NaColl * 1.2, "boost raises exhaust pulses: %.3f -> %.3f", NaColl, BoostColl);
+	CHECK(CutColl < FullColl * 0.3, "fuel cut drops exhaust pulses: %.3f -> %.3f", FullColl, CutColl);
+	CHECK(FullMean > IdleMean && FullMean > 20.0, "mean crank torque rises with load: idle %.1f -> WOT %.1f N m", IdleMean, FullMean);
+	CHECK(FullMax - FullMin > 50.0, "crank torque waveform has firing ripple: %.0f..%.0f N m", FullMin, FullMax);
+	CHECK(CutMean < FullMean * 0.3, "fuel cut kills torque: %.1f -> %.1f N m", FullMean, CutMean);
+
+	// Main harmonic orders: k = 4 (firing order for 4 cylinders) dominates at WOT.
+	M.UpdateHarmonics(EngineInputs{3000.0, 1.0, 1.0, 0.8, false}, 12);
+	const EngineOutput& O = M.Output();
+	int Best = 1;
+	for (int K = 2; K <= 12; ++K) if (O.harmonic_amp[K] > O.harmonic_amp[Best]) Best = K;
+	std::printf("  harmonics: order 4 %.3f, order 8 %.3f, order 1 %.3f, strongest order %d\n",
+		O.harmonic_amp[4], O.harmonic_amp[8], O.harmonic_amp[1], Best);
+	CHECK(O.harmonic_amp[4] > 0.05, "firing order 4 is present: %.3f", O.harmonic_amp[4]);
+	CHECK(O.harmonic_amp[4] > O.harmonic_amp[1] * 2.0 && O.harmonic_amp[4] > O.harmonic_amp[2] * 2.0, "firing order dominates low orders: %.3f vs %.3f / %.3f", O.harmonic_amp[4], O.harmonic_amp[1], O.harmonic_amp[2]);
+	CHECK(Best == 4, "strongest harmonic order is the firing order (got %d)", Best);
+	const double FullA4Ref = O.harmonic_amp[4];
+	M.UpdateHarmonics(EngineInputs{3000.0, 1.0, 1.0, 0.8, true}, 12);
+	CHECK(M.Output().harmonic_amp[4] < FullA4Ref * 0.3, "fuel cut drops firing harmonic: %.3f -> %.3f", FullA4Ref, M.Output().harmonic_amp[4]);
+}
+
+void TestAudioSynth()
+{
+	constexpr int Fs = 48000;
+	drift::AudioConfig C;
+	drift::AudioParams P;
+	P.Rpm = 900.f;
+	P.Throttle = 0.05f;
+	P.Load = 0.05f;
+	P.Gear = 1;
+	P.Cylinders = 4;
+	P.bTurbo = true;
+	for (int W = 0; W < 4; ++W) {
+		P.Wheels[W].Load = 3500.f;
+		P.Wheels[W].bOnRoad = true;
+		P.Wheels[W].Pan = (W % 2 == 0) ? -1.f : 1.f;
+	}
+
+	// Idle render: finite, audible, within range.
+	drift::AudioRenderer R;
+	R.Init(Fs);
+	const int Frames = Fs * 2;
+	std::vector<float> Buf(static_cast<size_t>(Frames) * 2);
+	R.Render(P, C, Buf.data(), Frames, 2);
+	double Sum = 0.0, Peak = 0.0;
+	bool Finite = true;
+	for (float X : Buf) {
+		Finite = Finite && std::isfinite(X);
+		Sum += static_cast<double>(X) * X;
+		Peak = std::max(Peak, std::fabs(static_cast<double>(X)));
+	}
+	const double Rms = std::sqrt(Sum / Buf.size());
+	CHECK(Finite, "audio buffer is finite (no NaN/Inf)");
+	CHECK(Rms > 0.01 && Rms < 0.7, "idle audio RMS sane: %.3f", Rms);
+	CHECK(Peak > 0.05 && Peak <= 1.0, "idle audio peak sane: %.3f", Peak);
+
+	// Steady tone follows the model's firing frequency: 3000 rpm -> 100 Hz, 6000 rpm -> 200 Hz.
+	auto ToneBuf = [&](float Rpm, float Boost) {
+		drift::AudioRenderer R2;
+		R2.Init(Fs);
+		drift::AudioParams P2 = P;
+		P2.Rpm = Rpm;
+		P2.Throttle = 1.f;
+		P2.Load = 1.f;
+		P2.BoostBar = Boost;
+		P2.Gear = 3;
+		P2.SpeedMs = 20.f;
+		for (int W = 0; W < 4; ++W) P2.Wheels[W].Load = 0.f;
+		std::vector<float> B(static_cast<size_t>(Fs / 2) * 2);
+		R2.Render(P2, C, B.data(), Fs / 4, 2);             // warm-up 0.25 s
+		R2.Render(P2, C, B.data(), Fs / 2, 2);             // 0.5 s analysis window
+		return B;
+	};
+	const std::vector<float> B3000 = ToneBuf(3000.f, 0.5f);
+	const std::vector<float> B6000 = ToneBuf(6000.f, 0.5f);
+	const double E100_3000 = Goertzel(B3000, 0, Fs / 2, Fs, 100.0);
+	const double E200_3000 = Goertzel(B3000, 0, Fs / 2, Fs, 200.0);
+	const double E100_6000 = Goertzel(B6000, 0, Fs / 2, Fs, 100.0);
+	const double E200_6000 = Goertzel(B6000, 0, Fs / 2, Fs, 200.0);
+	std::printf("  tone energy 100 Hz: 3000 rpm %.3g vs 6000 rpm %.3g | 200 Hz: 3000 rpm %.3g vs 6000 rpm %.3g\n",
+		E100_3000, E100_6000, E200_3000, E200_6000);
+	CHECK(E100_3000 > E100_6000 * 2.0, "100 Hz firing tone stronger at 3000 rpm");
+	CHECK(E200_6000 > E200_3000 * 2.0, "200 Hz firing tone stronger at 6000 rpm");
+
+	// Limiter bounce and overrun crackle stay finite and audible.
+	drift::AudioRenderer RL;
+	RL.Init(Fs);
+	drift::AudioParams PL = P;
+	PL.Rpm = 7900.f;
+	PL.Throttle = 1.f;
+	PL.Load = 1.f;
+	PL.BoostBar = 1.f;
+	PL.Gear = 3;
+	PL.SpeedMs = 30.f;
+	PL.bLimiter = true;
+	for (int W = 0; W < 4; ++W) PL.Wheels[W].Load = 0.f;
+	std::vector<float> BL(static_cast<size_t>(Fs) * 4);
+	RL.Render(PL, C, BL.data(), Fs, 2);
+	PL.bLimiter = false;
+	PL.Rpm = 5000.f;
+	PL.Throttle = 0.f;
+	PL.Load = -0.8f;
+	RL.Render(PL, C, BL.data() + static_cast<size_t>(Fs) * 2, Fs, 2);
+	double LimSum = 0.0, LimPeak = 0.0;
+	bool LimFinite = true;
+	for (float X : BL) {
+		LimFinite = LimFinite && std::isfinite(X);
+		LimSum += static_cast<double>(X) * X;
+		LimPeak = std::max(LimPeak, std::fabs(static_cast<double>(X)));
+	}
+	const double LimRms = std::sqrt(LimSum / BL.size());
+	CHECK(LimFinite, "limiter/overrun audio is finite");
+	CHECK(LimRms > 0.01 && LimPeak <= 1.0, "limiter/overrun audio RMS %.3f peak %.3f", LimRms, LimPeak);
+
+	// Model follows the car's cylinder count.
+	drift::AudioRenderer R8;
+	R8.Init(Fs);
+	drift::AudioParams P8 = P;
+	P8.Cylinders = 8;
+	P8.Rpm = 3000.f;
+	P8.Throttle = 1.f;
+	P8.Load = 1.f;
+	std::vector<float> B8(static_cast<size_t>(Fs / 4) * 2);
+	R8.Render(P8, C, B8.data(), Fs / 4, 2);
+	CHECK(R8.Model().Spec().cylinders == 8, "renderer configures 8-cylinder model: %d", R8.Model().Spec().cylinders);
+
+	// CPU cost: one core rendering 4 s of 48 kHz stereo at WOT 5000 rpm.
+	drift::AudioRenderer RC;
+	RC.Init(Fs);
+	drift::AudioParams PW = P;
+	PW.Rpm = 5000.f;
+	PW.Throttle = 1.f;
+	PW.Load = 1.f;
+	PW.BoostBar = 1.f;
+	PW.Gear = 3;
+	PW.SpeedMs = 25.f;
+	PW.Wheels[0].SlipRatio = 0.2f;
+	PW.Wheels[1].SlipRatio = 0.2f;
+	const int CpuSeconds = 4;
+	const int CpuFrames = Fs * CpuSeconds;
+	std::vector<float> CpuBuf(static_cast<size_t>(CpuFrames) * 2);
+	const auto T0 = std::chrono::steady_clock::now();
+	RC.Render(PW, C, CpuBuf.data(), CpuFrames, 2);
+	const auto T1 = std::chrono::steady_clock::now();
+	const double WallMs = std::chrono::duration<double, std::milli>(T1 - T0).count();
+	const double CorePct = 100.0 * (WallMs / 1000.0) / CpuSeconds;
+	std::printf("  audio CPU: %.1f ms for %d s stereo 48 kHz = %.2f%% of one core (real-time factor %.0fx)\n",
+		WallMs, CpuSeconds, CorePct, (CpuSeconds * 1000.0) / WallMs);
+	CHECK(CorePct < 50.0, "audio synthesis is cheaper than real time: %.2f%% of one core", CorePct);
+}
 }  // namespace
 
 int main() {
+	std::setvbuf(stdout, nullptr, _IONBF, 0);
 	struct T {
 		const char* name;
 		void (*fn)();
@@ -1214,6 +1464,8 @@ int main() {
 		{"seam kick", TestSeamKick},
 		{"coarse asphalt grows with speed", TestCoarseAsphaltSpeed},
 		{"ffb crest lightens", TestFfbCrestLightens},
+		{"engine model", TestEngineModel},
+		{"audio synthesis", TestAudioSynth},
 	};
 	for (const T& t : tests) {
 		const int before = g_failed;

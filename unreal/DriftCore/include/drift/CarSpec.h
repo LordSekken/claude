@@ -61,6 +61,7 @@ struct CarSpec {
 	double limiter_rpm = 7000.0;
 	double limiter_hz = 0.0;      // AC LIMITER_HZ: fuel-cut pulses of 1/hz; 0 = 60 ms cut
 	double engine_inertia = 0.18;
+	int cylinders = 4;            // engine cylinder count (sound model)
 	double coast_nm = 30.0;
 	bool turbo = false;
 	double boost_stock = 0.0, boost_target = 0.0;

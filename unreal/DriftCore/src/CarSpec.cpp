@@ -176,6 +176,9 @@ void CarSpec::FromJsonValue(const JsonValue& root, CarSpec& c) {
 	c.limiter_rpm = v.Num("limiter_rpm", c.limiter_rpm);
 	c.limiter_hz = v.Num("limiter_hz", c.limiter_hz);
 	c.engine_inertia = v.Num("engine_inertia", c.engine_inertia);
+	c.cylinders = static_cast<int>(v.Num("cylinders", c.cylinders));
+	if (c.cylinders < 1) c.cylinders = 1;
+	if (c.cylinders > 12) c.cylinders = 12;
 	c.coast_nm = v.Num("coast_nm", c.coast_nm);
 	c.turbo = v.Bool("turbo", c.turbo);
 	c.boost_stock = v.Num("boost_stock", c.boost_stock);

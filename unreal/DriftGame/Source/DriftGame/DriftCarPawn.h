@@ -37,6 +37,7 @@ class UInputAction;
 class UInputMappingContext;
 class USpringArmComponent;
 class UStaticMeshComponent;
+class UDriftEngineSynth;
 class UBoxComponent;
 
 UCLASS()
@@ -176,6 +177,7 @@ private:
 	double PhysicsShownUntil = 0.0;
 	double NextPhysicsLog = 0.0;
 	bool bAutoShotDone = false;
+	UPROPERTY() TObjectPtr<UDriftEngineSynth> EngineSound;   // procedural engine + tyre sound
 	bool bLocalStarted = false;
 	double NextNetSend = 0.0;
 	double NextNetLog = 0.0;

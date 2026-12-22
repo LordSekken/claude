@@ -8,7 +8,9 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 add_library(DriftCore STATIC
+	src/AudioSynth.cpp
 	src/CarSpec.cpp
+	src/EngineModel.cpp
 	src/Json.cpp
 	src/Surface.cpp
 	src/Suspension.cpp

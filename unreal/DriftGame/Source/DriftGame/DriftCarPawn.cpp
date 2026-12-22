@@ -4,6 +4,7 @@
 
 #include "Camera/CameraComponent.h"
 #include "Components/BoxComponent.h"
+#include "DriftAudio.h"
 #include "HeadMountedDisplayFunctionLibrary.h"
 #include "Components/StaticMeshComponent.h"
 #include "EnhancedInputComponent.h"
@@ -128,6 +129,10 @@ ADriftCarPawn::ADriftCarPawn()
 	HoodCamera->SetupAttachment(Root);
 	HoodCamera->SetFieldOfView(80.f);
 	HoodCamera->SetAutoActivate(false);
+
+	EngineSound = CreateDefaultSubobject<UDriftEngineSynth>(TEXT("EngineSound"));
+	EngineSound->SetupAttachment(Root);
+	EngineSound->bAutoActivate = false;   // started in StartLocal / ApplyRemote, once we know whose car it is
 }
 
 void ADriftCarPawn::BeginPlay()
@@ -165,6 +170,10 @@ void ADriftCarPawn::StartLocal()
 			PlaceOnLine(SpawnAt, SpawnAtYaw, TEXT("spawn"));
 		}
 		ResetCar(SpawnAt, SpawnAtYaw);
+	}
+	if (EngineSound)
+	{
+		EngineSound->StartSound(true);
 	}
 	LastOnRoad = SpawnLocation = GetActorLocation();
 	LastOnRoadYaw = SpawnYaw = GetActorRotation().Yaw;
@@ -707,6 +716,10 @@ void ADriftCarPawn::Tick(float DeltaSeconds)
 		LineSpeed = LineDistance < 40.0 ? Line.SpeedAt(LineIndex) : -1.f;
 	}
 	SyncVisuals(DeltaSeconds);
+	if (EngineSound)
+	{
+		EngineSound->SetParams(FDriftAudioParams::FromVehicle(*Vehicle));
+	}
 	if (Telemetry)
 	{
 		Telemetry->Sample(DeltaSeconds, *Vehicle, GetActorLocation());
@@ -1082,6 +1095,10 @@ void ADriftCarPawn::ApplyRemote(float DeltaSeconds)
 	}
 	SetActorLocationAndRotation(Loc, Rot);
 	RemoteVelocity = FVector(B ? FMath::Lerp(FVector(A->Velocity), FVector(B->Velocity), Alpha) : FVector(A->Velocity));
+	if (EngineSound && EngineSound->StartSound(false))
+	{
+		EngineSound->SetParams(FDriftAudioParams::FromRemote(A->Rpm, A->Gear, static_cast<float>(RemoteVelocity.Size() * 0.01)));
+	}
 	if (FPlatformTime::Seconds() > NextNetSend)   // reused as a log timer on remote cars
 	{
 		NextNetSend = FPlatformTime::Seconds() + 2.0;
