@@ -233,7 +233,7 @@ int main(int argc, char** argv) {
 		}
 		// Per drift-angle band: AC's final_ff and our kingpin column torque (N m), same windows.
 		const double edges[] = {0, 5, 10, 20, 30, 45, 60, 90};
-		std::printf("band     n    AC ff   ours N m\n");
+		std::printf("band     n    AC ff   ours N m\n");
 		for (int b = 0; b + 1 < 8; ++b) {
 			double sf = 0, st = 0; int n = 0;
 			for (const FfbPair& p : ffb_pairs) {
