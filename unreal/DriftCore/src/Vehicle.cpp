@@ -15,19 +15,6 @@ double Interp(const std::vector<double>& x, const std::vector<double>& y, double
 }
 }  // namespace
 
-SurfaceInfo GetSurfaceInfo(Surface s) {
-	switch (s) {
-		case Surface::Asphalt: return {1.0, 0.0, true};
-		case Surface::Kerb: return {0.93, 0.0, true};
-		case Surface::Concrete: return {0.95, 0.0, true};
-		case Surface::Dirt: return {0.72, 0.05, false};
-		case Surface::Grass: return {0.58, 0.09, false};
-		case Surface::Gravel: return {0.55, 0.20, false};
-		case Surface::Sand: return {0.5, 0.30, false};
-	}
-	return {1.0, 0.0, true};
-}
-
 Vehicle::Vehicle(const CarSpec& spec) : spec_(spec) {
 	const double L = spec_.wheelbase;
 	const double rmean = (spec_.radius_f + spec_.radius_r) * 0.5;
@@ -282,8 +269,11 @@ void Vehicle::SubStep(double dt, World& world) {
 		// Load acts along the ground normal: the suspension arms react the part
 		// of the strut force that isn't (else a pitched car creeps at rest).
 		Vec3 f = wh.dir_f * wh.fx + wh.dir_s * wh.fy + wh.normal * wh.fz;
-		const double drag = GetSurfaceInfo(wh.surface).drag;
-		if (drag > 0.0) f -= wh.dir_f * (Sign(wh.v_long) * drag * wh.fz);
+		// Drag term of the old flat model (legacy switch); the new model folds it into the friction curve.
+		if (GetSurfaceModel().legacy_flat) {
+			const double drag = GetSurfaceInfo(wh.surface).drag;
+			if (drag > 0.0) f -= wh.dir_f * (Sign(wh.v_long) * drag * wh.fz);
+		}
 		force_acc_ += f;
 		torque_acc_ += (wh.point - com_).Cross(f);
 	}
@@ -545,7 +535,6 @@ void Vehicle::CenterCoupling(double t_out, double dt) {
 }
 
 Vec2 Vehicle::TireForce(WheelState& wh, double omega, double dt) const {
-	const double grip = GetSurfaceInfo(wh.surface).grip;
 	const double vden = std::fabs(wh.v_long) > 3.0 ? std::fabs(wh.v_long) : 3.0;
 	const double sr = (omega * wh.radius - wh.v_long) / vden;
 	const double speed = std::sqrt(wh.v_long * wh.v_long + wh.v_lat * wh.v_lat);
@@ -554,6 +543,9 @@ Vec2 Vehicle::TireForce(WheelState& wh, double omega, double dt) const {
 	const double v_slide = std::sqrt(slide_x * slide_x + wh.v_lat * wh.v_lat);
 	wh.slip_ratio = sr;
 	wh.slip_angle = sa;
+	// Surface curve: static at standstill, dynamic once the patch slides at slip_speed.
+	const double grip = SurfaceFriction(wh.surface, v_slide);
+	wh.surface_grip = grip;
 	return wh.tire.Compute(sr, sa, wh.fz, grip, v_slide, wh.ts);
 }
 

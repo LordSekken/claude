@@ -11,6 +11,7 @@
 #pragma once
 
 #include <array>
+#include <string>
 #include <vector>
 
 #include "drift/CarSpec.h"
@@ -19,12 +20,35 @@
 
 namespace drift {
 
-enum class Surface { Asphalt, Kerb, Concrete, Dirt, Grass, Gravel, Sand };
+enum class Surface { Asphalt, Kerb, Concrete, Dirt, Grass, Gravel, Sand, Snow, Ice, Mud, Rock, Paint, Count };
 struct SurfaceInfo {
 	double grip;
 	double drag;
 	bool road;
 };
+// Per-surface friction curve: multiplier on the tyre's peak mu, from static (standing) to dynamic
+// (sliding), reached at slip_speed m/s of contact-patch slip. Loose surfaces rise (dynamic > static),
+// hard surfaces fall. legacy_grip / legacy_drag are the old flat model and its drag term.
+struct SurfaceTuning {
+	double static_friction = 1.0;
+	double dynamic_friction = 1.0;
+	double slip_speed = 2.0;
+	double drag = 0.0;
+	bool road = true;
+	double legacy_grip = 1.0;
+	double legacy_drag = 0.0;
+};
+struct SurfaceModel {
+	bool legacy_flat = false;   // LegacyFlat=1: old flat grip multiplier + drag
+	SurfaceTuning surface[static_cast<int>(Surface::Count)];
+};
+const SurfaceModel& GetSurfaceModel();
+void SetSurfaceModel(const SurfaceModel& m);
+void ResetSurfaceModel();
+// Loads the [DriftSurface] section of an ini file (Unreal Game.ini or a plain file). Unlisted keys keep defaults.
+bool LoadSurfaceIni(const char* path, std::string* error = nullptr);
+// Grip multiplier for surface s at contact-patch sliding speed v_slide (m/s).
+double SurfaceFriction(Surface s, double v_slide);
 SurfaceInfo GetSurfaceInfo(Surface s);
 
 struct GroundHit {
@@ -89,6 +113,7 @@ struct WheelState {
 	double fz = 0.0, steer = 0.0;
 	double v_long = 0.0, v_lat = 0.0;
 	double slip_ratio = 0.0, slip_angle = 0.0;
+	double surface_grip = 1.0;   // surface friction multiplier at this step's sliding speed
 	double fx = 0.0, fy = 0.0;
 	double drive_torque = 0.0;
 	Vec3 dir_f{0, 0, -1}, dir_s{1, 0, 0};

@@ -1,0 +1,165 @@
+// Road surface model: per-surface static and dynamic friction, with the dynamic value reached at a
+// slip speed. Hard surfaces lose grip when the tyre slides; loose surfaces gain grip as material piles
+// up in front of the tyre. Every number is tunable from the [DriftSurface] section of Game.ini
+// (LoadSurfaceIni); LegacyFlat=1 restores the old flat grip multiplier plus drag.
+#include "drift/Vehicle.h"
+
+#include <cctype>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <string>
+
+namespace drift {
+
+namespace {
+
+constexpr int kSurfaceCount = static_cast<int>(Surface::Count);
+
+SurfaceModel DefaultModel() {
+	SurfaceModel m;
+	m.legacy_flat = false;
+	auto set = [&](Surface s, double st, double dy, double slip, double drag, bool road, double lg, double ld) {
+		SurfaceTuning& t = m.surface[static_cast<int>(s)];
+		t.static_friction = st;
+		t.dynamic_friction = dy;
+		t.slip_speed = slip;
+		t.drag = drag;
+		t.road = road;
+		t.legacy_grip = lg;
+		t.legacy_drag = ld;
+	};
+	// Tarmac is unchanged from the old build: the tyre's own friction law supplies the slide falloff.
+	set(Surface::Asphalt, 1.00, 1.00, 2.0, 0.00, true, 1.00, 0.00);
+	set(Surface::Kerb, 0.93, 0.93, 2.0, 0.00, true, 0.93, 0.00);
+	set(Surface::Concrete, 0.95, 0.95, 2.0, 0.00, true, 0.95, 0.00);
+	// Loose surfaces: grip rises with sliding until the dynamic value.
+	set(Surface::Dirt, 0.72, 0.90, 2.0, 0.00, false, 0.72, 0.05);
+	set(Surface::Grass, 0.58, 0.66, 2.0, 0.00, false, 0.58, 0.09);
+	set(Surface::Gravel, 0.55, 0.90, 2.0, 0.00, false, 0.55, 0.20);
+	set(Surface::Sand, 0.50, 0.85, 2.0, 0.00, false, 0.50, 0.30);
+	set(Surface::Snow, 0.50, 0.40, 2.0, 0.00, false, 0.50, 0.10);
+	// Hard low-grip surfaces lose grip when sliding.
+	set(Surface::Ice, 0.18, 0.12, 1.5, 0.00, true, 0.18, 0.00);
+	set(Surface::Mud, 0.40, 0.60, 2.0, 0.00, false, 0.40, 0.15);
+	set(Surface::Rock, 0.90, 0.80, 2.0, 0.00, true, 0.90, 0.00);
+	set(Surface::Paint, 0.35, 0.28, 2.0, 0.00, true, 0.35, 0.00);
+	return m;
+}
+
+SurfaceModel g_model = DefaultModel();
+
+std::string Lower(std::string s) {
+	for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+	return s;
+}
+
+std::string Trim(const std::string& s) {
+	size_t a = 0, b = s.size();
+	while (a < b && std::isspace(static_cast<unsigned char>(s[a]))) ++a;
+	while (b > a && std::isspace(static_cast<unsigned char>(s[b - 1]))) --b;
+	return s.substr(a, b - a);
+}
+
+bool ParseSurface(const std::string& name, Surface& out) {
+	static const struct { const char* name; Surface s; } kNames[] = {
+		{"tarmac", Surface::Asphalt}, {"asphalt", Surface::Asphalt}, {"kerb", Surface::Kerb},
+		{"concrete", Surface::Concrete}, {"dirt", Surface::Dirt}, {"grass", Surface::Grass},
+		{"gravel", Surface::Gravel}, {"sand", Surface::Sand}, {"snow", Surface::Snow},
+		{"ice", Surface::Ice}, {"mud", Surface::Mud}, {"rock", Surface::Rock}, {"paint", Surface::Paint},
+	};
+	for (const auto& n : kNames)
+		if (name == n.name) { out = n.s; return true; }
+	return false;
+}
+
+}  // namespace
+
+const SurfaceModel& GetSurfaceModel() { return g_model; }
+void SetSurfaceModel(const SurfaceModel& m) { g_model = m; }
+void ResetSurfaceModel() { g_model = DefaultModel(); }
+
+double SurfaceFriction(Surface s, double v_slide) {
+	const int i = static_cast<int>(s);
+	if (i < 0 || i >= kSurfaceCount) return 1.0;
+	const SurfaceTuning& t = g_model.surface[i];
+	if (g_model.legacy_flat) return t.legacy_grip;
+	const double v = v_slide > 0.0 ? v_slide : 0.0;
+	const double k = t.slip_speed > 1e-4 ? (v < t.slip_speed ? v / t.slip_speed : 1.0) : 1.0;
+	return t.static_friction + (t.dynamic_friction - t.static_friction) * k;
+}
+
+SurfaceInfo GetSurfaceInfo(Surface s) {
+	const int i = static_cast<int>(s);
+	if (i < 0 || i >= kSurfaceCount) return {1.0, 0.0, true};
+	const SurfaceTuning& t = g_model.surface[i];
+	if (g_model.legacy_flat) return {t.legacy_grip, t.legacy_drag, t.road};
+	return {t.static_friction, t.drag, t.road};
+}
+
+bool LoadSurfaceIni(const char* path, std::string* error) {
+	if (!path) return false;
+	std::ifstream in(path);
+	if (!in) {
+		if (error) *error = std::string("cannot open ") + path;
+		return false;
+	}
+	SurfaceModel m = DefaultModel();   // start from the built-in defaults, then apply the file
+	std::string line, section;
+	bool ok = true;
+	int line_no = 0;
+	while (std::getline(in, line)) {
+		++line_no;
+		const size_t semi = line.find_first_of(";#");
+		if (semi != std::string::npos) line.erase(semi);
+		line = Trim(line);
+		if (line.empty()) continue;
+		if (line.front() == '[') {
+			section = Lower(Trim(line.substr(1, line.find(']') == std::string::npos ? std::string::npos : line.find(']') - 1)));
+			continue;
+		}
+		if (section != "driftsurface") continue;
+		const size_t eq = line.find('=');
+		if (eq == std::string::npos) continue;
+		const std::string key = Lower(Trim(line.substr(0, eq)));
+		const std::string val = Trim(line.substr(eq + 1));
+		if (key == "legacyflat") {
+			m.legacy_flat = val == "1" || Lower(val) == "true" || Lower(val) == "yes" || Lower(val) == "on";
+			continue;
+		}
+		// <Surface><Field>, e.g. GravelDynamic=1.15
+		static const char* kFields[] = {"static", "dynamic", "slipspeed", "drag", "road", "legacygrip", "legacydrag"};
+		bool applied = false;
+		for (const char* field : kFields) {
+			const std::string f(field);
+			if (key.size() <= f.size() || key.compare(key.size() - f.size(), f.size(), f) != 0) continue;
+			Surface s;
+			if (!ParseSurface(key.substr(0, key.size() - f.size()), s)) break;
+			SurfaceTuning& t = m.surface[static_cast<int>(s)];
+			if (f == "road") {
+				t.road = val == "1" || Lower(val) == "true" || Lower(val) == "yes" || Lower(val) == "on";
+			} else {
+				char* end = nullptr;
+				const double d = std::strtod(val.c_str(), &end);
+				if (end == val.c_str()) {
+					if (error) *error = "line " + std::to_string(line_no) + ": bad number for " + key;
+					ok = false;
+					break;
+				}
+				if (f == "static") t.static_friction = d;
+				else if (f == "dynamic") t.dynamic_friction = d;
+				else if (f == "slipspeed") t.slip_speed = d;
+				else if (f == "drag") t.drag = d;
+				else if (f == "legacygrip") t.legacy_grip = d;
+				else if (f == "legacydrag") t.legacy_drag = d;
+			}
+			applied = true;
+			break;
+		}
+		(void)applied;
+	}
+	g_model = m;
+	return ok;
+}
+
+}  // namespace drift

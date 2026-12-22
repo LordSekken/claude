@@ -822,6 +822,134 @@ void TestExampleSpecs() {
 
 }  // namespace
 
+
+namespace {
+struct DriftResult { double duration = 0.0, dist = 0.0, max_up = 1.0, slip_grip_max = 0.0; };
+DriftResult BenchDrift(Surface surf, double entry, bool legacy = false) {
+	ResetSurfaceModel();
+	if (legacy) {
+		SurfaceModel m = GetSurfaceModel();
+		m.legacy_flat = true;
+		SetSurfaceModel(m);
+	}
+	FlatWorld w;
+	w.grass_x = -1.0;
+	w.outer = surf;
+	Vehicle v = Settled(TestCar(), w, 2.0);
+	v.SetMotion(Vec3(0, 0, -entry), Vec3());
+	for (int i = 0; i < 4; ++i) v.SetWheelOmega(i, entry / v.Wheel(i).radius);
+	v.in.direct_steer = true;
+	v.in.steer = 0.8;
+	v.in.handbrake = 1.0;
+	v.in.throttle = 1.0;
+	Run(0.4, v, w);
+	v.in.handbrake = 0.0;
+	v.in.steer = -0.5;
+	DriftResult r;
+	bool started = false;
+	const double dt = 1.0 / 60.0;
+	const Vec3 p0 = v.Origin();
+	for (int i = 0; i < 60 * 12; ++i) {
+		v.Step(dt, w);
+		r.max_up = std::fmin(r.max_up, v.Up().y);
+		const double a = std::fabs(v.DriftAngleDeg());
+		if (a > 15.0 && v.Speed() > 4.0) {
+			r.duration += dt;
+			started = true;
+			for (int k = 0; k < 4; ++k) r.slip_grip_max = std::fmax(r.slip_grip_max, v.Wheel(k).surface_grip);
+		} else if (started) {
+			break;
+		}
+	}
+	r.dist = (v.Origin() - p0).Length();
+	ResetSurfaceModel();
+	return r;
+}
+
+void TestSurfaceAsphaltUnchanged() {
+	// Asphalt: grip at every sliding speed stays >= 90 % of its standing value, and the car behaves
+	// exactly as with the old flat model.
+	const double standing = SurfaceFriction(Surface::Asphalt, 0.0);
+	CHECK(standing == 1.0, "asphalt standing grip %g (was 1.0)", standing);
+	for (double v = 0.5; v <= 20.0; v += 0.5)
+		CHECK(SurfaceFriction(Surface::Asphalt, v) >= 0.9 * standing, "asphalt at %g m/s: %g", v, SurfaceFriction(Surface::Asphalt, v));
+	const DriftResult now = BenchDrift(Surface::Asphalt, 24.0, false);
+	const DriftResult old = BenchDrift(Surface::Asphalt, 24.0, true);
+	std::printf("  asphalt drift: %.2f s / %.1f m (old flat model %.2f s / %.1f m)\n", now.duration, now.dist, old.duration, old.dist);
+	CHECK(now.duration > 1.0, "asphalt drift holds: %.2f s", now.duration);
+	CHECK(std::fabs(now.duration - old.duration) < 1e-6 && std::fabs(now.dist - old.dist) < 1e-6,
+	      "asphalt same as old flat model: %.3f s %.2f m vs %.3f s %.2f m", now.duration, now.dist, old.duration, old.dist);
+}
+
+void TestSurfaceCurves() {
+	// Every surface has its own entry. Loose surfaces gain grip with sliding up to the dynamic value;
+	// hard low-grip surfaces lose grip; road paint is very slippery.
+	for (Surface s : {Surface::Dirt, Surface::Grass, Surface::Gravel, Surface::Sand, Surface::Mud}) {
+		SurfaceModel m = GetSurfaceModel();
+		const SurfaceTuning& t = m.surface[static_cast<int>(s)];
+		CHECK(t.dynamic_friction > t.static_friction, "loose surface %d gains grip: %g -> %g", (int)s, t.static_friction, t.dynamic_friction);
+		CHECK(SurfaceFriction(s, 0.0) == t.static_friction, "surface %d standing", (int)s);
+		CHECK(SurfaceFriction(s, t.slip_speed) > SurfaceFriction(s, 0.0), "surface %d slide grip rises at %g m/s", (int)s, t.slip_speed);
+		CHECK(SurfaceFriction(s, t.slip_speed * 4.0) == t.dynamic_friction, "surface %d reaches dynamic", (int)s);
+	}
+	for (Surface s : {Surface::Ice, Surface::Rock, Surface::Paint, Surface::Snow}) {
+		SurfaceModel m = GetSurfaceModel();
+		const SurfaceTuning& t = m.surface[static_cast<int>(s)];
+		CHECK(t.dynamic_friction < t.static_friction, "hard/low-grip surface %d loses grip: %g -> %g", (int)s, t.static_friction, t.dynamic_friction);
+		CHECK(SurfaceFriction(s, 5.0) < SurfaceFriction(s, 0.0), "surface %d sliding grip below standing", (int)s);
+	}
+	CHECK(GetSurfaceModel().surface[static_cast<int>(Surface::Paint)].static_friction <
+	      0.5 * GetSurfaceModel().surface[static_cast<int>(Surface::Asphalt)].static_friction, "road paint very slippery");
+	// Legacy switch: old flat multipliers and drag come back.
+	SurfaceModel m = GetSurfaceModel();
+	m.legacy_flat = true;
+	SetSurfaceModel(m);
+	CHECK(SurfaceFriction(Surface::Gravel, 0.0) == 0.55 && SurfaceFriction(Surface::Gravel, 10.0) == 0.55, "legacy gravel flat 0.55");
+	CHECK(GetSurfaceInfo(Surface::Gravel).drag == 0.20, "legacy gravel drag 0.20");
+	CHECK(GetSurfaceInfo(Surface::Sand).drag == 0.30, "legacy sand drag 0.30");
+	ResetSurfaceModel();
+}
+
+void TestSurfaceIni() {
+	// Values come from [DriftSurface] in an ini file, and the one switch restores the flat model.
+	const char* path = "drift_surface_test.ini";
+	{
+		std::ofstream f(path);
+		f << "[Other]\nGravelDynamic=9.0\n[DriftSurface]\nLegacyFlat=False\n; comment\nGravelStatic=0.40\nGravelDynamic=0.80\nGravelSlipSpeed=3.0\nTarmacStatic=0.99\n";
+	}
+	std::string err;
+	CHECK(LoadSurfaceIni(path, &err), "load ini: %s", err.c_str());
+	CHECK(std::fabs(SurfaceFriction(Surface::Gravel, 0.0) - 0.40) < 1e-9, "ini gravel static %g", SurfaceFriction(Surface::Gravel, 0.0));
+	CHECK(std::fabs(SurfaceFriction(Surface::Gravel, 1.5) - 0.60) < 1e-9, "ini gravel halfway %g", SurfaceFriction(Surface::Gravel, 1.5));
+	CHECK(std::fabs(SurfaceFriction(Surface::Gravel, 5.0) - 0.80) < 1e-9, "ini gravel dynamic %g", SurfaceFriction(Surface::Gravel, 5.0));
+	CHECK(std::fabs(SurfaceFriction(Surface::Asphalt, 0.0) - 0.99) < 1e-9, "ini tarmac %g", SurfaceFriction(Surface::Asphalt, 0.0));
+	{
+		std::ofstream f(path);
+		f << "[DriftSurface]\nLegacyFlat=True\n";
+	}
+	CHECK(LoadSurfaceIni(path, &err), "load legacy ini: %s", err.c_str());
+	CHECK(GetSurfaceModel().legacy_flat, "LegacyFlat switch on");
+	CHECK(SurfaceFriction(Surface::Gravel, 8.0) == 0.55, "legacy gravel after ini %g", SurfaceFriction(Surface::Gravel, 8.0));
+	std::remove(path);
+	ResetSurfaceModel();
+}
+
+void TestSurfaceGravelDrift() {
+	// On gravel, sliding raises the surface grip above its standing value, and a drift at the same
+	// entry speed lasts longer than on asphalt. No rollover on either.
+	const double standing = SurfaceFriction(Surface::Gravel, 0.0);
+	const double sliding = SurfaceFriction(Surface::Gravel, 4.0);
+	CHECK(sliding > standing, "gravel slide grip %g > standing %g", sliding, standing);
+	const DriftResult asp = BenchDrift(Surface::Asphalt, 24.0);
+	const DriftResult grv = BenchDrift(Surface::Gravel, 24.0);
+	std::printf("  gravel drift: %.2f s / %.1f m vs asphalt %.2f s / %.1f m\n", grv.duration, grv.dist, asp.duration, asp.dist);
+	CHECK(grv.duration > 1.0, "gravel drift holds: %.2f s", grv.duration);
+	CHECK(grv.slip_grip_max > standing + 0.05, "gravel drift grip rises above standing: %g > %g", grv.slip_grip_max, standing);
+	CHECK(grv.duration > asp.duration, "gravel drift lasts longer than asphalt: %.2f s vs %.2f s", grv.duration, asp.duration);
+	CHECK(asp.max_up > 0.9 && grv.max_up > 0.9, "no rollover: up %.3f / %.3f", asp.max_up, grv.max_up);
+}
+}  // namespace
+
 int main() {
 	struct T {
 		const char* name;
@@ -857,6 +985,10 @@ int main() {
 		{"synchro", TestSynchro},
 		{"anti-stall", TestAntiStall},
 		{"example specs", TestExampleSpecs},
+		{"surface asphalt unchanged", TestSurfaceAsphaltUnchanged},
+		{"surface curves", TestSurfaceCurves},
+		{"surface ini", TestSurfaceIni},
+		{"surface gravel drift", TestSurfaceGravelDrift},
 	};
 	for (const T& t : tests) {
 		const int before = g_failed;
