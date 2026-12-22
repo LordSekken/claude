@@ -348,6 +348,13 @@ vite files) is an unrelated web app.
   ~1.9x across wheel angle, AC's is nearly flat. Ruled out: pneumatic trail, vertical load term (removing it
   raises torque), front suspension geometry (AC's own hardpoints, identical in Miata and RX-7), front lateral
   grip (x0.85 breaks the full-lock band). Front mu_lat unchanged.
+- 2026-12-22 WHEEL FORCE, supersedes the 2026-10-25/26 curve (34 N m, exp 1.5) and steering shaping: both were
+  fitted to signed band averages, where left and right drifts cancel, and the wheel table paired the steering at a
+  window's start with the force at its end. Sample by sample (BDC Miata + RX-7, 4 Brooklyn recordings) AC's
+  final_ff is linear in our kingpin torque at every wheel position: ref ~95 N m, exp 1, corr 0.91-0.93.
+  ffb_steer_shape is now off by default (switch kept); ac_replay ... ffb prints AC and game force per band.
+  Car JSONs must not carry ffb_torque_ref 34 / exp 1.5 (set 95 / 1.0, or drop both keys). Real gap left: beyond
+  0.7 of lock AC gives 0.30-0.39, ours 0.48-0.52. Not yet driven.
 - Per-car FFB scale: CarSpec ffb_torque_ref (BDC 105 after the suspension change). Replay now: bias +0.09,
   RMS 3.09, gain 0.86 (old model 2.7 / 0.93 - still open: gain < 1 = we react less than AC).
 
