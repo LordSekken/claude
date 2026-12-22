@@ -35,6 +35,11 @@ struct TireParams {
 
 	double relax_len = 0.45;       // m, lateral relaxation length at low slip (halves at the limit)
 
+	// Radial (vertical) compliance in series with the suspension spring: lets the tyre follow road
+	// detail (bumps, kerbs, seams) and turns short height changes into load changes.
+	double vert_stiff = 600000.0;  // N/m
+	double vert_damp = 1500.0;     // N s/m
+
 	// Thermal (lumped): tread surface ring, carcass, gas.
 	double tread_heat_cap = 1200.0;    // J/K, whole tread surface layer
 	double carcass_heat_cap = 3500.0;  // J/K

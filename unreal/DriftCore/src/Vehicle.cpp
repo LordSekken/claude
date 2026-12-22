@@ -68,6 +68,13 @@ Vehicle::Vehicle(const CarSpec& spec) : spec_(spec) {
 		const double share = wh.front ? 1.0 - spec_.com_from_front / spec_.wheelbase : spec_.com_from_front / spec_.wheelbase;
 		wh.c_design = Clamp(0.5 * spec_.mass * kGravity * share / wh.spring, 0.0, wh.travel);
 	}
+	for (WheelState& wh : wheels_) {
+		// Static radial sag is the zero of the tyre's vertical compliance: the car sits at the ride height its
+		// spec was tuned with, and only changes in load around that sag move the deflection.
+		const double share = wh.front ? 1.0 - spec_.com_from_front / spec_.wheelbase : spec_.com_from_front / spec_.wheelbase;
+		const double kt = wh.tire.Params().vert_stiff;
+		wh.tyre_deflect0 = kt > 1.0 ? 0.5 * spec_.mass * kGravity * share / kt : 0.0;
+	}
 	if (kin_f_.Valid() && kin_f_.MaxSteer() > 0.01)
 		steer_ratio_ = std::fmin(spec_.steer_lock, kin_f_.MaxSteer()) / Deg2Rad(spec_.rim_lock_deg);
 	Reset(Vec3(0, 0, 0), Mat3::Identity());
@@ -86,8 +93,11 @@ void Vehicle::Reset(const Vec3& origin, const Mat3& rot) {
 	for (WheelState& wh : wheels_) {
 		wh.omega = 0.0;
 		wh.compression = wh.prev_compression = 0.0;
+		wh.tyre_deflect = wh.tyre_deflect0;
 		wh.contact = false;
 	}
+	ffb_torque_lp_ = ffb_bump_kick_ = 0.0;
+	ffb_lp_init_ = false;
 	gear_ = select_gear_ = 1;
 	input_omega_ = engage_time_ = 0.0;
 	grinding_ = false;
@@ -428,25 +438,126 @@ void Vehicle::UpdateSteering(double dt) {
 void Vehicle::UpdateSuspension(World& world, double dt) {
 	const Vec3 up = Up();
 	const Vec3 origin = Origin();
-	for (WheelState& wh : wheels_) {
+	// Spring + damper + bump stop force for one wheel at compression c (no anti-roll bar). Outputs the
+	// linear slopes so the series tyre compliance can solve its deflection implicitly.
+	auto susp_force = [&](const WheelState& wh, double c, double c_prev, double& k_eff, double& d_eff) {
+		const double vel = (c - c_prev) / dt;
+		const CarSpec::Susp& su = wh.front ? spec_.susp_f : spec_.susp_r;
+		double f, k, dmp;
+		if (su.bumpstop_up > 0.0) {
+			// Spring from the design position, two-stage damper, damped bump stop / packers.
+			const double x = c - wh.c_design;
+			f = wh.spring * x + su.prog * x * std::fabs(x);
+			k = wh.spring + 2.0 * su.prog * std::fabs(x);
+			const double slow = vel > 0.0 ? wh.bump : wh.rebound;
+			const double fast = vel > 0.0 ? su.bump_fast : su.rebound_fast;
+			const double thr = vel > 0.0 ? su.bump_thr : su.rebound_thr;
+			const double av = std::fabs(vel);
+			if (fast > 0.0 && av > thr) {
+				f += Sign(vel) * (slow * thr + fast * (av - thr));
+				dmp = fast;
+			} else {
+				f += Sign(vel) * slow * av;
+				dmp = slow;
+			}
+			const double stop = su.packer_range > 0.0 ? std::fmin(su.packer_range, wh.travel) : wh.travel;
+			const double into = c - stop * 0.999;
+			if (into > 0.0) {
+				f += su.stop_rate * into + (vel > 0.0 ? su.stop_damp * vel : 0.0);
+				k += su.stop_rate;
+				if (vel > 0.0) dmp += su.stop_damp;
+			}
+		} else {
+			const double damp = vel > 0.0 ? wh.bump : wh.rebound;
+			f = wh.spring * c + damp * vel;
+			k = wh.spring;
+			dmp = damp;
+			if (c > wh.travel * 0.92) {
+				f += (c - wh.travel * 0.92) * wh.spring * 12.0;   // bump stop
+				k += wh.spring * 12.0;
+			}
+		}
+		k_eff = k;
+		d_eff = dmp;
+		return f;
+	};
+
+	// Footprint sampling: rays across the tyre width and along the contact patch. Each ray gives the mesh
+	// height plus the surface's authored height offset at that point; the wheel takes the averaged point
+	// and normal. A kerb edge, seam or coarse patch therefore hits one side of the footprint first.
+	Vec3 fwd_h = Forward() - up * Forward().Dot(up);
+	Vec3 right_h = Right() - up * Right().Dot(up);
+	if (fwd_h.Length() > 1e-4) fwd_h = fwd_h.Normalized();
+	if (right_h.Length() > 1e-4) right_h = right_h.Normalized();
+	double c_rigid[4] = {0.0, 0.0, 0.0, 0.0};
+	for (int wi = 0; wi < 4; ++wi) {
+		WheelState& wh = wheels_[static_cast<size_t>(wi)];
 		const Vec3 from = origin + rot_ * (wh.mount + Vec3(wh.kin_centre.x, 0.0, wh.kin_centre.z));
 		const double length = wh.travel + wh.radius;
-		GroundHit hit = world.Raycast(from, from - up * length);
 		wh.prev_compression = wh.compression;
-		if (!hit.hit) {
+		const Vec3 offs[5] = {Vec3(), right_h * wh.half_width, right_h * -wh.half_width,
+		                      fwd_h * (wh.radius * 0.3), fwd_h * (wh.radius * -0.3)};
+		Vec3 pts[5], mesh_pts[5];
+		bool ok[5] = {false, false, false, false, false};
+		Vec3 nrm;
+		Vec3 avg;
+		int hits = 0;
+		for (int k = 0; k < 5; ++k) {
+			const Vec3 fk = from + offs[k];
+			GroundHit hit = world.Raycast(fk, fk - up * length);
+			if (!hit.hit) continue;
+			ok[k] = true;
+			pts[k] = hit.point + up * SurfaceHeightOffset(hit.surface, hit.point);
+			mesh_pts[k] = hit.point;
+			nrm += hit.normal;
+			avg += pts[k];
+			++hits;
+			if (k == 0) wh.surface = hit.surface;
+		}
+		if (!ok[0]) {
 			wh.contact = false;
 			wh.compression = 0.0;
+			wh.tyre_deflect = wh.tyre_deflect0;
 			wh.fz = 0.0;
 			continue;
 		}
 		wh.contact = true;
-		wh.point = hit.point;
-		wh.normal = hit.normal.Normalized();
-		wh.surface = hit.surface;
-		// AC-style suspension: compression may run past the bump stop (its stiff spring pushes back).
+		wh.point = avg * (1.0 / hits);
+		Vec3 normal;
+		if (ok[1] && ok[2] && ok[3] && ok[4]) {
+			// Plane through the mesh footprint: captures road slope and the tilt of a kerb edge. The
+			// mm-scale texture offsets are height detail, not a tilt of the car's load vector.
+			Vec3 fn = (mesh_pts[4] - mesh_pts[3]).Cross(mesh_pts[1] - mesh_pts[2]);
+			if (fn.Length() > 1e-9) normal = fn.Normalized();
+		}
+		if (normal.Length() < 0.5) normal = nrm.Length() > 1e-9 ? nrm.Normalized() : up;
+		if (normal.Dot(up) < 0.0) normal = normal * -1.0;
+		wh.normal = normal;
+		const double dist = (from - wh.point).Dot(up);
 		const bool ac_susp = (wh.front ? spec_.susp_f : spec_.susp_r).bumpstop_up > 0.0;
-		wh.compression = Clamp(length - (hit.point - from).Length(), 0.0, ac_susp ? wh.travel + 0.08 : wh.travel);
+		const double cmax = ac_susp ? wh.travel + 0.08 : wh.travel;
+		c_rigid[wi] = Clamp(length - dist, 0.0, cmax);
 	}
+
+	// Radial compliance in series with the suspension: the road height sets the rigid wheel position; the
+	// tyre deflects on its vertical spring-damper (vert_stiff/vert_damp) and the remaining travel loads
+	// the suspension spring. Solved implicitly per wheel so fast kerb/seam edges are stable at 480 Hz.
+	for (WheelState& wh : wheels_) {
+		if (!wh.contact) continue;
+		const int wi = static_cast<int>(&wh - wheels_.data());
+		const double d_prev = wh.tyre_deflect;
+		const double c_trial = c_rigid[wi] - d_prev + wh.tyre_deflect0;
+		double k_eff = wh.spring, damp_eff = wh.bump;
+		const double f0 = susp_force(wh, c_trial, wh.prev_compression, k_eff, damp_eff);
+		const TireParams& tp = wh.tire.Params();
+		const double kt = tp.vert_stiff, ct = tp.vert_damp;
+		const double denom = k_eff + kt + (damp_eff + ct) / dt;
+		const double delta = denom > 1e-6 ? (f0 - kt * d_prev) / denom : 0.0;
+		wh.tyre_deflect = Clamp(d_prev + delta, 0.0, 0.2);   // a tyre pushes, it cannot pull
+		const bool ac_susp = (wh.front ? spec_.susp_f : spec_.susp_r).bumpstop_up > 0.0;
+		wh.compression = Clamp(c_rigid[wi] - wh.tyre_deflect + wh.tyre_deflect0, 0.0, ac_susp ? wh.travel + 0.08 : wh.travel);
+	}
+
 	// Spring + damper + anti-roll bars.
 	for (int axle = 0; axle < 2; ++axle) {
 		WheelState& l = wheels_[static_cast<size_t>(axle * 2)];
@@ -456,26 +567,8 @@ void Vehicle::UpdateSuspension(World& world, double dt) {
 		for (int k = 0; k < 2; ++k) {
 			WheelState& wh = k == 0 ? l : r;
 			if (!wh.contact) continue;
-			const double vel = (wh.compression - wh.prev_compression) / dt;
-			const CarSpec::Susp& su = wh.front ? spec_.susp_f : spec_.susp_r;
-			double f;
-			if (su.bumpstop_up > 0.0) {
-				// Spring from the design position, two-stage damper, damped bump stop / packers.
-				const double x = wh.compression - wh.c_design;
-				f = wh.spring * x + su.prog * x * std::fabs(x);
-				const double slow = vel > 0.0 ? wh.bump : wh.rebound;
-				const double fast = vel > 0.0 ? su.bump_fast : su.rebound_fast;
-				const double thr = vel > 0.0 ? su.bump_thr : su.rebound_thr;
-				const double av = std::fabs(vel);
-				f += Sign(vel) * (fast > 0.0 && av > thr ? slow * thr + fast * (av - thr) : slow * av);
-				const double stop = su.packer_range > 0.0 ? std::fmin(su.packer_range, wh.travel) : wh.travel;
-				const double into = wh.compression - stop * 0.999;
-				if (into > 0.0) f += su.stop_rate * into + (vel > 0.0 ? su.stop_damp * vel : 0.0);
-			} else {
-				const double damp = vel > 0.0 ? wh.bump : wh.rebound;
-				f = wh.spring * wh.compression + damp * vel;
-				if (wh.compression > wh.travel * 0.92) f += (wh.compression - wh.travel * 0.92) * wh.spring * 12.0;   // bump stop
-			}
+			double k_eff, d_eff;
+			double f = susp_force(wh, wh.compression, wh.prev_compression, k_eff, d_eff);
 			f += k == 0 ? arb_f : -arb_f;
 			const double tilt = up.Dot(wh.normal);
 			wh.fz = (f > 0.0 ? f : 0.0) * (tilt > 0.2 ? tilt : 0.2);
@@ -695,35 +788,27 @@ void Vehicle::ApplyExternal(const ExternalState& s, double dt) {
 	const double speed = Speed();
 	double f = 0.0;
 	if (s.steer_torque_ref > 0.0) {
-		// Physical steering torque (tyre forces about the kingpins): soft-limited so a big load
-		// still reads as "more" instead of a flat clip.
 		// Physical steering torque (tyre forces about the kingpins) mapped onto the wheel: (T / ref)^exp,
-		// soft-limited so a big load still reads as "more" instead of a flat clip. exp 1.4 with ref 84 N m
-		// matches the owner's AC recordings (force vs lateral g in grip and mid-drift, BDC Miata, Brooklyn).
-		const double ax = std::pow(std::fabs(s.steer_torque) / s.steer_torque_ref, s.steer_torque_exp > 0.1 ? s.steer_torque_exp : 1.0);
-		const double x = s.steer_torque < 0.0 ? -ax : ax;
+		// soft-limited so a big load still reads as "more" instead of a flat clip. Split into the slow
+		// steering part (soft-limited) and the fast bump part (linear, filtered impulse), as in ComputeFfb.
+		if (!ffb_lp_init_) {
+			ffb_torque_lp_ = s.steer_torque;
+			ffb_lp_init_ = true;
+		}
+		ffb_torque_lp_ += (s.steer_torque - ffb_torque_lp_) * Clamp(dt / 0.01, 0.0, 1.0);
+		const double fast = s.steer_torque - ffb_torque_lp_;
+		ffb_bump_kick_ += (fast - ffb_bump_kick_) * Clamp(dt / 0.02, 0.0, 1.0);
+		const double ax = std::pow(std::fabs(ffb_torque_lp_) / s.steer_torque_ref, s.steer_torque_exp > 0.1 ? s.steer_torque_exp : 1.0);
+		const double x = ffb_torque_lp_ < 0.0 ? -ax : ax;
 		f = x / std::sqrt(std::sqrt(1.0 + x * x * x * x));
+		f += Clamp(ffb_bump_kick_ / s.steer_torque_ref, -0.6, 0.6);
 	} else {
 		f = s.rack_force / s.rack_force_ref;
 	}
 	f += FfbCommon(dt, s.steer_torque_ref > 0.0 ? s.steer_torque_ref : 84.0);
 
-	// Road feel (physically motivated, on top of AC's road buzz in FfbCommon): the steering geometry turns
-	// a quick change in one front wheel's load (a bump, a seam, a kerb edge) into a kick at the rim.
-	// High-pass each front load (60 ms) and feed the left-right difference; + = the right wheel loaded ->
-	// rim pushed right.
-	{
-		double hp[2];
-		const double a = Clamp(dt / 0.06, 0.0, 1.0);
-		for (int k = 0; k < 2; ++k) {
-			const WheelState& wh = wheels_[static_cast<size_t>(k)];
-			if (ffb_fz_lp_[k] <= 0.0) ffb_fz_lp_[k] = wh.fz;
-			ffb_fz_lp_[k] += (wh.fz - ffb_fz_lp_[k]) * a;
-			hp[k] = wh.fz - ffb_fz_lp_[k];
-		}
-		const double ref = spec_.mass * kGravity * 0.25;
-		f += ffb_fx.road * 0.6 * Clamp((hp[1] - hp[0]) / ref, -0.5, 0.5);
-	}
+	// The old separate load-difference cue is gone: the physical steering torque above already carries the
+	// load change through the kingpin geometry, so counting it again would double the kick.
 	f *= ffb_fade_;
 	if (ffb_jolt_t_ > 0.0) {
 		ffb_jolt_t_ -= dt;
@@ -791,7 +876,7 @@ double Vehicle::FfbCommon(double dt, double torque_ref) {
 	vk.amp = kerb && fronts_loaded ? ffb_fx.kerb * 0.6 * on : 0.0;
 	vk.hz = Clamp(speed / 0.6, 1.0, 200.0);
 	// Road buzz: AC's "road" = sin(30 rad per metre travelled) x |vertical g|. Half strength here: the
-	// same gain also drives the load-difference kick (ApplyExternal).
+	// physical column torque already carries the bumps and kerbs (see ComputeFfb).
 	FfbVib& vr = ffb_vib_[kVibRoad];
 	vr.wave = FfbWave::Sine;
 	vr.amp = ffb_fx.road * 0.5 * Clamp(std::fabs(ffb_vert_g_), 0.0, 1.0) * on;
@@ -971,11 +1056,22 @@ void Vehicle::ComputeFfb(double dt) {
 			tau += (at - kp).Cross(force).Dot(axis);
 		}
 		steer_torque_ = -tau * steer_ratio_ - ffb_rim_damp * (steer_ratio_ > 0.0 ? ffb_steer_rate_ / steer_ratio_ : 0.0);
+		// Physical torque reaches the rim in two parts. The slow steering part uses AC's curve (soft-limited);
+		// the fast part (a seam, kerb edge, coarse asphalt: one short signed pulse per substep) is captured
+		// as a filtered impulse and added linearly, so a single bump gives one kick at its true strength.
+		if (!ffb_lp_init_) {
+			ffb_torque_lp_ = steer_torque_;
+			ffb_lp_init_ = true;
+		}
+		ffb_torque_lp_ += (steer_torque_ - ffb_torque_lp_) * Clamp(dt / 0.01, 0.0, 1.0);
+		const double fast = steer_torque_ - ffb_torque_lp_;
+		ffb_bump_kick_ += (fast - ffb_bump_kick_) * Clamp(dt / 0.02, 0.0, 1.0);
 		// Fitted on the owner's AC recordings (BDC Miata and RX-7, Brooklyn; ac_replay ffb): AC's final_ff ~
 		// column torque / 95 N m, linear, at every wheel position (corr 0.91-0.93).
-		const double ax = std::pow(std::fabs(steer_torque_) / ffb_torque_ref, ffb_torque_exp);
-		const double x = steer_torque_ < 0.0 ? -ax : ax;
+		const double ax = std::pow(std::fabs(ffb_torque_lp_) / ffb_torque_ref, ffb_torque_exp);
+		const double x = ffb_torque_lp_ < 0.0 ? -ax : ax;
 		f = x / std::sqrt(std::sqrt(1.0 + x * x * x * x));
+		f += Clamp(ffb_bump_kick_ / ffb_torque_ref, -0.6, 0.6);
 		// Optional steering-angle shaping, off by default: 0.3x at centre, 1.0x from 0.4 of lock. It was fitted to
 		// signed band averages, where left and right drifts cancel; sample by sample AC has no such drop.
 		if (ffb_steer_shape) f *= Clamp(0.25 + 1.85 * std::fabs(in.steer), 0.3, 1.0);

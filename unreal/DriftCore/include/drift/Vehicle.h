@@ -37,6 +37,13 @@ struct SurfaceTuning {
 	bool road = true;
 	double legacy_grip = 1.0;
 	double legacy_drag = 0.0;
+	// Authored road detail fed to the tyre footprint (metres): deterministic height field keyed to world
+	// position, so a bump, seam or kerb repeats exactly. Raise lifts the whole surface (kerb lip).
+	double bump_amp = 0.0;      // peak height of surface texture (asphalt mm, kerb cm)
+	double bump_wave = 0.1;     // m, texture wavelength
+	double raise = 0.0;         // m, surface lift (kerb)
+	double seam_amp = 0.0;      // m, expansion-joint groove depth
+	double seam_spacing = 16.0; // m along world Z between joints
 };
 struct SurfaceModel {
 	bool legacy_flat = false;   // LegacyFlat=1: old flat grip multiplier + drag
@@ -50,6 +57,9 @@ bool LoadSurfaceIni(const char* path, std::string* error = nullptr);
 // Grip multiplier for surface s at contact-patch sliding speed v_slide (m/s).
 double SurfaceFriction(Surface s, double v_slide);
 SurfaceInfo GetSurfaceInfo(Surface s);
+// Vertical road detail offset (m) of surface s at a world position: authored texture, kerb lift, seams.
+// Deterministic: the same position always gives the same height (no noise).
+double SurfaceHeightOffset(Surface s, const Vec3& world_pos);
 
 struct GroundHit {
 	bool hit = false;
@@ -102,6 +112,9 @@ struct WheelState {
 	double spring = 30000, bump = 2500, rebound = 4000, travel = 0.2;
 	TireModel tire;
 	TireState ts;             // tyre temperatures, pressure, wear, relaxed slip
+	double tyre_deflect = 0.0;   // radial tyre compression (m), series compliance
+	double tyre_deflect0 = 0.0;  // static radial sag (m): zeroed so car files keep their ride height
+	double half_width = 0.115;   // m, half the tyre section width (footprint sampling)
 	double camber = 0.0;      // + = top out (suspension geometry)
 	double c_design = 0.0;    // compression at the geometry's design pose
 	Vec3 kin_centre, kp_point, kp_axis{0, 1, 0};   // from the kinematics table (body axes, vs design centre)
@@ -310,6 +323,9 @@ private:
 	double ffb_prev_steer_ = 0.0, ffb_steer_rate_ = 0.0, ffb_vert_g_ = 0.0;
 	bool ffb_have_prev_ = false;
 	double ffb_fz_lp_[2] = {0.0, 0.0};
+	double ffb_torque_lp_ = 0.0;      // slow (steering) part of the physical column torque, N m
+	double ffb_bump_kick_ = 0.0;      // filtered fast part of the column torque (bumps, seams, kerbs), N m
+	bool ffb_lp_init_ = false;
 	double ffb_jolt_ = 0.0, ffb_jolt_t_ = 0.0, ffb_time_ = 0.0;
 	unsigned rng_ = 12345u;
 	std::vector<BodyContact> contacts_;

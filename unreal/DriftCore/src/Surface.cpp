@@ -5,6 +5,7 @@
 #include "drift/Vehicle.h"
 
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -44,6 +45,28 @@ SurfaceModel DefaultModel() {
 	set(Surface::Mud, 0.40, 0.60, 2.0, 0.00, false, 0.40, 0.15);
 	set(Surface::Rock, 0.90, 0.80, 2.0, 0.00, true, 0.90, 0.00);
 	set(Surface::Paint, 0.35, 0.28, 2.0, 0.00, true, 0.35, 0.00);
+	// Authored road detail (real scales): asphalt aggregate is mm-scale at a few cm wavelength, a kerb is a
+	// few cm high, expansion joints are a few mm deep.
+	auto detail = [&](Surface s, double amp, double wave, double raise, double seam_amp, double seam_spacing) {
+		SurfaceTuning& t = m.surface[static_cast<int>(s)];
+		t.bump_amp = amp;
+		t.bump_wave = wave;
+		t.raise = raise;
+		t.seam_amp = seam_amp;
+		t.seam_spacing = seam_spacing;
+	};
+	detail(Surface::Asphalt, 0.001, 0.35, 0.0, 0.004, 16.0);
+	detail(Surface::Kerb, 0.006, 0.12, 0.03, 0.0, 16.0);
+	detail(Surface::Concrete, 0.0012, 0.08, 0.0, 0.005, 12.0);
+	detail(Surface::Dirt, 0.005, 0.25, 0.0, 0.0, 16.0);
+	detail(Surface::Grass, 0.004, 0.35, 0.0, 0.0, 16.0);
+	detail(Surface::Gravel, 0.006, 0.30, 0.0, 0.0, 16.0);
+	detail(Surface::Sand, 0.006, 0.30, 0.0, 0.0, 16.0);
+	detail(Surface::Snow, 0.008, 0.20, 0.0, 0.0, 16.0);
+	detail(Surface::Ice, 0.0006, 0.15, 0.0, 0.0, 16.0);
+	detail(Surface::Mud, 0.008, 0.30, 0.0, 0.0, 16.0);
+	detail(Surface::Rock, 0.008, 0.15, 0.0, 0.0, 16.0);
+	detail(Surface::Paint, 0.001, 0.35, 0.0, 0.0, 16.0);
 	return m;
 }
 
@@ -97,6 +120,27 @@ SurfaceInfo GetSurfaceInfo(Surface s) {
 	return {t.static_friction, t.drag, t.road};
 }
 
+double SurfaceHeightOffset(Surface s, const Vec3& p) {
+	const int i = static_cast<int>(s);
+	if (i < 0 || i >= kSurfaceCount) return 0.0;
+	const SurfaceTuning& t = g_model.surface[i];
+	double h = t.raise;
+	if (t.bump_amp > 0.0 && t.bump_wave > 0.0) {
+		// Deterministic texture: three incommensurate sine waves across the road (function of world Z, so
+		// left and right wheels ride the same profile and a straight line stays straight).
+		const double k = 6.283185307179586 / t.bump_wave;
+		h += t.bump_amp * (0.55 * std::sin(k * p.z) + 0.30 * std::sin(k * 1.7 * p.z + 1.3) + 0.15 * std::sin(k * 2.3 * p.z + 2.7));
+	}
+	if (t.seam_amp > 0.0 && t.seam_spacing > 0.1) {
+		// Narrow groove across world Z every seam_spacing metres (expansion joint): smooth cosine dip.
+		const double zz = p.z / t.seam_spacing;
+		const double d = std::fabs(zz - std::round(zz)) * t.seam_spacing;
+		const double w = 0.12;   // broad beveled joint: the footprint envelops it into one kick
+		if (d < w) h -= t.seam_amp * (0.5 + 0.5 * std::cos(3.14159265358979323846 * d / w));
+	}
+	return h;
+}
+
 bool LoadSurfaceIni(const char* path, std::string* error) {
 	if (!path) return false;
 	std::ifstream in(path);
@@ -128,7 +172,8 @@ bool LoadSurfaceIni(const char* path, std::string* error) {
 			continue;
 		}
 		// <Surface><Field>, e.g. GravelDynamic=1.15
-		static const char* kFields[] = {"static", "dynamic", "slipspeed", "drag", "road", "legacygrip", "legacydrag"};
+		static const char* kFields[] = {"static", "dynamic", "slipspeed", "drag", "road", "legacygrip", "legacydrag",
+		                               "bumpamp", "bumpwave", "raise", "seamamp", "seamspacing"};
 		bool applied = false;
 		for (const char* field : kFields) {
 			const std::string f(field);
@@ -152,6 +197,11 @@ bool LoadSurfaceIni(const char* path, std::string* error) {
 				else if (f == "drag") t.drag = d;
 				else if (f == "legacygrip") t.legacy_grip = d;
 				else if (f == "legacydrag") t.legacy_drag = d;
+				else if (f == "bumpamp") t.bump_amp = d;
+				else if (f == "bumpwave") t.bump_wave = d;
+				else if (f == "raise") t.raise = d;
+				else if (f == "seamamp") t.seam_amp = d;
+				else if (f == "seamspacing") t.seam_spacing = d;
 			}
 			applied = true;
 			break;

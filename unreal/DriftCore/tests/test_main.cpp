@@ -6,6 +6,7 @@
 #include <functional>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "drift/CarSpec.h"
@@ -948,6 +949,226 @@ void TestSurfaceGravelDrift() {
 	CHECK(grv.duration > asp.duration, "gravel drift lasts longer than asphalt: %.2f s vs %.2f s", grv.duration, asp.duration);
 	CHECK(asp.max_up > 0.9 && grv.max_up > 0.9, "no rollover: up %.3f / %.3f", asp.max_up, grv.max_up);
 }
+
+// Flat road with a kerb strip between z1 (near) and z0 (far, more negative).
+class StripWorld : public FlatWorld {
+public:
+	double kerb_z0 = 0.0, kerb_z1 = 0.0;
+	GroundHit Raycast(const Vec3& from, const Vec3& to) override {
+		GroundHit h = FlatWorld::Raycast(from, to);
+		if (h.hit && kerb_z1 > kerb_z0 && h.point.z <= kerb_z1 && h.point.z >= kerb_z0) h.surface = Surface::Kerb;
+		return h;
+	}
+};
+
+// Smooth road hump (a crest): y = hump_h * 0.5 (1 + cos(pi (z - hump_z) / hump_half)).
+class HumpWorld : public FlatWorld {
+public:
+	double hump_z = -28.0, hump_h = 0.07, hump_half = 2.5;
+	double Height(double z) const {
+		const double d = (z - hump_z) / hump_half;
+		return std::fabs(d) < 1.0 ? hump_h * 0.5 * (1.0 + std::cos(3.14159265358979323846 * d)) : 0.0;
+	}
+	double Slope(double z) const {
+		const double d = (z - hump_z) / hump_half;
+		if (std::fabs(d) >= 1.0) return 0.0;
+		return hump_h * 0.5 * (-std::sin(3.14159265358979323846 * d)) * 3.14159265358979323846 / hump_half;
+	}
+	GroundHit Raycast(const Vec3& from, const Vec3& to) override {
+		GroundHit h;
+		// March down the ray to the first point at or below the ground surface, then bisect.
+		const int n = 64;
+		double t0 = 0.0, t1 = -1.0;
+		auto yline = [&](double t) { return from.y + (to.y - from.y) * t; };
+		auto zline = [&](double t) { return from.z + (to.z - from.z) * t; };
+		for (int i = 0; i <= n; ++i) {
+			const double t = static_cast<double>(i) / n;
+			if (yline(t) <= Height(zline(t))) {
+				t1 = t;
+				t0 = static_cast<double>(i - 1) / n;
+				break;
+			}
+		}
+		if (t1 < 0.0) return h;
+		for (int i = 0; i < 30; ++i) {
+			const double tm = 0.5 * (t0 + t1);
+			if (yline(tm) <= Height(zline(tm))) t1 = tm;
+			else t0 = tm;
+		}
+		const double t = t1;
+		h.hit = true;
+		h.point = from + (to - from) * t;
+		h.surface = Surface::Asphalt;
+		h.normal = Vec3(0.0, 1.0, -Slope(h.point.z)).Normalized();
+		return h;
+	}
+};
+
+Vehicle Cruiser(const CarSpec& spec, World& w, double speed, int gear) {
+	Vehicle v = Settled(spec, w, 1.0);
+	v.SetGear(gear, true);
+	v.SetMotion(Vec3(0, 0, -speed), Vec3());
+	for (int i = 0; i < 4; ++i) v.SetWheelOmega(i, speed / v.Wheel(i).radius);
+	v.SetEngineRpm(speed / v.Wheel(2).radius * spec.gears[static_cast<size_t>(gear - 1)] * spec.final_drive * 60.0 / kTau);
+	return v;
+}
+
+void SetAsphaltSeams(bool on) {
+	SurfaceModel m = GetSurfaceModel();
+	m.surface[static_cast<int>(Surface::Asphalt)].seam_amp = on ? 0.004 : 0.0;
+	SetSurfaceModel(m);
+}
+
+void TestKerbKick() {
+	// Driving over a kerb strip: the footprint climbs the raised kerb profile, so the tyre load rises and
+	// the physical steering torque gives one signed kick (compared against the same run on flat asphalt).
+	ResetSurfaceModel();
+	SetAsphaltSeams(false);
+	CarSpec spec = KinCar();
+	StripWorld kerb;
+	kerb.kerb_z0 = -20.0;
+	kerb.kerb_z1 = -18.5;
+	FlatWorld flat;
+	const double dt = 1.0 / 240.0;
+	auto run = [&](World& w, double* fz_peak, double* force_peak) {
+		Vehicle v = Cruiser(spec, w, 16.0, 3);
+		v.in.direct_steer = true;
+		v.in.steer = 0.04;
+		v.in.throttle = 0.25;
+		double pk_fz = 0.0, pk_f = 0.0;
+		for (int i = 0; i < static_cast<int>(2.0 / dt); ++i) {
+			v.Step(dt, w);
+			const double z = v.Origin().z;
+			if (z <= -17.0 && z >= -22.0) {
+				pk_fz = std::fmax(pk_fz, v.Wheel(0).fz + v.Wheel(1).fz);
+				pk_f = std::fmax(pk_f, std::fabs(v.FfbForce()));
+			}
+		}
+		*fz_peak = pk_fz;
+		*force_peak = pk_f;
+	};
+	double flat_fz = 0.0, flat_f = 0.0, kerb_fz = 0.0, kerb_f = 0.0;
+	run(flat, &flat_fz, &flat_f);
+	run(kerb, &kerb_fz, &kerb_f);
+	double kerb_fz2 = 0.0, kerb_f2 = 0.0;
+	run(kerb, &kerb_fz2, &kerb_f2);
+	std::printf("  kerb: front load %.0f (flat) -> %.0f N, FFB peak %.3f (flat %.3f), repeat %.0f N / %.3f\n",
+	            flat_fz, kerb_fz, kerb_f, flat_f, kerb_fz2, kerb_f2);
+	CHECK(kerb_fz > flat_fz + 400.0, "kerb raises tyre load over the footprint: %.0f vs %.0f N", kerb_fz, flat_fz);
+	CHECK(std::fabs(kerb_f - flat_f) > 0.01, "kerb gives a steering kick: %.3f vs %.3f", kerb_f, flat_f);
+	CHECK(std::fabs(kerb_fz - kerb_fz2) < 1e-6 && std::fabs(kerb_f - kerb_f2) < 1e-6, "kerb kick repeats");
+	ResetSurfaceModel();
+}
+
+void TestSeamKick() {
+	// Crossing an expansion joint: the deterministic height field gives one repeatable signed kick, and none
+	// away from the seam.
+	CarSpec spec = KinCar();
+	auto peak_at_seam = [&](bool seams) {
+		ResetSurfaceModel();
+		SetAsphaltSeams(seams);
+		FlatWorld w;
+		Vehicle v = Cruiser(spec, w, 20.0, 4);
+		v.in.direct_steer = true;
+		v.in.steer = 0.04;
+		v.in.throttle = 0.3;
+		double prev = 0.0, peak = 0.0, away = 0.0;
+		const double dt = 1.0 / 240.0;
+		bool have = false;
+		for (int i = 0; i < static_cast<int>(1.35 / dt); ++i) {
+			v.Step(dt, w);
+			const double f = v.FfbForce();
+			if (have) {
+				const double d = f - prev;
+				const double z = v.Origin().z;
+				if (z < -14.5 && z > -19.0) {   // front wheels cross the joint at z = -16
+					if (std::fabs(d) > std::fabs(peak)) peak = d;
+				}
+				if (z > -12.0) away = std::fmax(away, std::fabs(d));
+			}
+			prev = f;
+			have = true;
+		}
+		ResetSurfaceModel();
+		return std::pair<double, double>(peak, away);
+	};
+	const std::pair<double, double> on1 = peak_at_seam(true);
+	const std::pair<double, double> on2 = peak_at_seam(true);
+	const std::pair<double, double> off = peak_at_seam(false);
+	std::printf("  seam: kick %.4f (repeat %.4f, no-seam %.4f), away %.4f\n", on1.first, on2.first, off.first, on1.second);
+	CHECK(std::fabs(on1.first - off.first) > 0.004, "seam gives a steering kick: %.4f vs %.4f", on1.first, off.first);
+	CHECK(std::fabs(on1.first - on2.first) < 1e-6, "seam kick repeats exactly: %.6f vs %.6f", on1.first, on2.first);
+	CHECK(std::fabs(off.first) < std::fabs(on1.first) * 0.5, "no seam, no kick: %.4f", off.first);
+}
+
+void TestCoarseAsphaltSpeed() {
+	// Coarse asphalt texture (mm scale) builds with speed: the suspension damper isolates faster bumps, so
+	// the tyre load variation grows from low to high speed.
+	ResetSurfaceModel();
+	SetAsphaltSeams(false);
+	CarSpec spec = TestCar();
+	auto rms_load = [&](double speed) {
+		FlatWorld w;
+		Vehicle v = Settled(spec, w, 1.0);
+		v.SetGear(0, true);   // neutral: coast at the set speed
+		v.SetMotion(Vec3(0, 0, -speed), Vec3());
+		for (int i = 0; i < 4; ++i) v.SetWheelOmega(i, speed / v.Wheel(i).radius);
+		const double dt = 1.0 / 240.0;
+		double sum = 0.0, sum2 = 0.0, vsum = 0.0;
+		int n = 0;
+		for (int i = 0; i < static_cast<int>(1.6 / dt); ++i) {
+			v.Step(dt, w);
+			if (i < static_cast<int>(0.3 / dt)) continue;
+			const double fz = v.Wheel(0).fz + v.Wheel(1).fz;
+			sum += fz;
+			sum2 += fz * fz;
+			vsum += v.Speed();
+			++n;
+		}
+		const double mean = sum / n;
+		const double rms = std::sqrt(std::fmax(0.0, sum2 / n - mean * mean));
+		return std::pair<double, double>(rms, vsum / n);
+	};
+	const std::pair<double, double> lo = rms_load(10.0);
+	const std::pair<double, double> hi = rms_load(28.0);
+	std::printf("  coarse asphalt load RMS: %.0f N at %.1f m/s, %.0f N at %.1f m/s\n", lo.first, lo.second, hi.first, hi.second);
+	CHECK(lo.first > 1.0, "asphalt texture excites the tyre at low speed: %.1f N RMS", lo.first);
+	CHECK(hi.first > lo.first * 1.25, "asphalt texture grows with speed: %.1f vs %.1f N RMS", hi.first, lo.first);
+	ResetSurfaceModel();
+}
+
+void TestFfbCrestLightens() {
+	// Over a crest the tyres unload; the physical steering torque (kingpin moment) drops with the load, so
+	// the rim goes light instead of being held up by a separate load cue.
+	ResetSurfaceModel();
+	SetAsphaltSeams(false);
+	CarSpec spec = KinCar();
+	HumpWorld w;
+	Vehicle v = Cruiser(spec, w, 20.0, 4);
+	v.in.direct_steer = true;
+	v.in.steer = 0.05;
+	v.in.throttle = 0.3;
+	double base_fz = 0.0, base_ffb = 0.0;
+	double min_fz = 1e9, ffb_at_min = 0.0;
+	const double dt = 1.0 / 240.0;
+	for (int i = 0; i < static_cast<int>(1.9 / dt); ++i) {
+		v.Step(dt, w);
+		const double z = v.Origin().z;
+		const double fz = v.Wheel(0).fz + v.Wheel(1).fz;
+		if (z > -18.0) {
+			base_fz = fz;
+			base_ffb = std::fabs(v.FfbForce());
+		}
+		if (z < -26.0 && z > -34.0 && fz < min_fz) {
+			min_fz = fz;
+			ffb_at_min = std::fabs(v.FfbForce());
+		}
+	}
+	std::printf("  crest: front load %.0f -> %.0f N, FFB |f| %.3f -> %.3f\n", base_fz, min_fz, base_ffb, ffb_at_min);
+	CHECK(min_fz < base_fz * 0.85, "crest unloads the front tyres: %.0f -> %.0f N", base_fz, min_fz);
+	CHECK(ffb_at_min < base_ffb * 0.8, "steering lightens over the crest: %.3f -> %.3f", base_ffb, ffb_at_min);
+	ResetSurfaceModel();
+}
 }  // namespace
 
 int main() {
@@ -989,6 +1210,10 @@ int main() {
 		{"surface curves", TestSurfaceCurves},
 		{"surface ini", TestSurfaceIni},
 		{"surface gravel drift", TestSurfaceGravelDrift},
+		{"kerb kick", TestKerbKick},
+		{"seam kick", TestSeamKick},
+		{"coarse asphalt grows with speed", TestCoarseAsphaltSpeed},
+		{"ffb crest lightens", TestFfbCrestLightens},
 	};
 	for (const T& t : tests) {
 		const int before = g_failed;
