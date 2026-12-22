@@ -29,6 +29,9 @@ we do not copy anyone's code. Outputs go to `C:\Dev\ac_re\...` or `unreal/DriftG
   Single-kn5 mode (Brooklyn Park style) still works.
 - Racing line: `AcFastLane` reads `ai/fast_lane.ai` (v7). The exporter writes `racing_line.json`, the spawn faces along the line,
   and Drift Lab's reset puts the car back on it.
+- Spawn: racing line first; else the start dummy if it lies on the road; else `RoadSpawn` picks a road spot and the heading with the
+  longest clear run (on the road, no wall) near it. Pit-lane pads do not count as road (Brooklyn Park's pit dummy sat on an isolated
+  pit pad facing a fence). track.json records `spawn` (racing_line / dummy / road / origin).
 - Still missing: friction table consumed by DriftUnrealWorld,
   ROTATION in models.ini (flagged as a warning), encrypted kn5 files (some paid DLC), multi-layout
   `data/` extras (cameras, ai_hints), AC surface sound/vibration (`SIN_HEIGHT` bumps).

@@ -49,6 +49,8 @@ static func export_track(track_path: String, out_dir: String, track_name := "", 
 	var start := Transform3D(Basis(), Vector3(0, 2, 0))
 	var start_rank := 99
 	var warnings: Array = []
+	var road_tris := PackedVector3Array()   # road surface triangles, for a spawn when there is no usable start
+	var wall_tris := PackedVector3Array()
 	for model: Dictionary in models:
 		var kr := Kn5Loader.load_model(model.path, "", false)
 		if not kr.ok:
@@ -91,6 +93,10 @@ static func export_track(track_path: String, out_dir: String, track_name := "", 
 				vis += 1
 				out.add_child(_mi("VIS_%d" % vis, mesh))
 		UnrealCarExporter.max_tex = 4096
+		# Pit-lane pads are not "the road": Brooklyn Park's AC_PIT_0 sits on an isolated pit pad 47 m from the track.
+		var spawn_road: Array = (surfaces.get("ROAD", []) + surfaces.get("ROAD_HIDDEN", [])).filter(func(m: MeshInstance3D) -> bool: return not _is_pit(m, pkg.get("surfaces", {})))
+		road_tris.append_array(RoadSpawn.collect(spawn_road, root, model.position))
+		wall_tris.append_array(RoadSpawn.collect(surfaces.get("WALL", []) + surfaces.get("WALL_HIDDEN", []), root, model.position))
 		# Spawn at the pit (the start grid if there is no pit box); the best-ranked dummy over all files wins.
 		var ranks := ["AC_PIT_0", "AC_START_0", "AC_HOTLAP_START_0"]
 		for r in ranks.size():
@@ -130,6 +136,27 @@ static func export_track(track_path: String, out_dir: String, track_name := "", 
 			warnings.append("fast_lane.ai not used: %s" % (lr.get("error", "failed validation")))
 	elif start_rank != 99:
 		warnings.append("no ai/fast_lane.ai: no racing line, spawn direction from the pit dummy")
+	var spawn_source := "racing_line" if line != null and start_rank != 99 and line.points[line.nearest(start.origin)].distance_to(start.origin) < 40.0 else ("dummy" if start_rank != 99 else "origin")
+	if line != null and start_rank == 99:
+		spawn_source = "racing_line"
+	if spawn_source != "racing_line" and not road_tris.is_empty():
+		# No racing line: keep the start dummy only if it lies on the road. AC pit/parking dummies often do not
+		# (Brooklyn Park's is 96 m off the track facing a fence); then spawn on the nearest road, facing along it.
+		var have := start_rank != 99
+		if not have or not RoadSpawn.on_road(road_tris, start.origin):
+			var ref := start.origin
+			if not have:
+				var c := Vector3.ZERO
+				for i in range(0, road_tris.size(), maxi(road_tris.size() / 3000, 1)):
+					c += road_tris[i]
+				ref = c / float(ceili(float(road_tris.size()) / float(maxi(road_tris.size() / 3000, 1))))
+			var d := RoadSpawn.derive_clear(road_tris, wall_tris, ref, -start.basis.z if have else Vector3.ZERO)
+			if d.ok:
+				start = d.transform
+				spawn_source = "road"
+				warnings.append("start %s: spawn derived from the road surface (%.0f m clear ahead)" % ["dummy is off the road" if have else "dummy missing", d.run])
+			else:
+				warnings.append("could not derive a spawn from the road: %s" % d.error)
 	out.add_child(UnrealTrackExporter._marker("START", start.origin + Vector3.UP * 0.3))
 	out.add_child(UnrealTrackExporter._marker("START_AHEAD", start.origin + Vector3.UP * 0.3 - start.basis.z.normalized() * 5.0))
 
@@ -152,10 +179,19 @@ static func export_track(track_path: String, out_dir: String, track_name := "", 
 		"format": "drift_lab_unreal_track_1", "id": id, "name": track_name,
 		"source": "assetto_corsa", "keep_materials": true, "meshes": counts,
 		"layout": str(pkg.get("layout", "")), "models": models.map(func(m: Dictionary) -> String: return m.file),
-		"surfaces": pkg.get("surfaces", {}), "racing_line": line != null, "warnings": warnings,
+		"surfaces": pkg.get("surfaces", {}), "racing_line": line != null, "spawn": spawn_source, "warnings": warnings,
 	})
 	return {"ok": phys > 0, "id": id, "counts": counts, "warnings": warnings,
 		"message": "Exported %s to %s (%s)%s" % [track_name, dir, counts, "" if warnings.is_empty() else " WARNINGS: " + "; ".join(warnings)]}
+
+
+## A pit-lane mesh: AC's surfaces.ini marks the KEY (IS_PITLANE), else a "PIT" in the name.
+static func _is_pit(mi: MeshInstance3D, surfaces: Dictionary) -> bool:
+	var up := str(mi.name).to_upper()
+	var m := RegEx.create_from_string("^[0-9]+([A-Z]+)").search(up)
+	if m and surfaces.has(m.get_string(1)) and surfaces[m.get_string(1)].get("pitlane", false):
+		return true
+	return up.contains("PIT")
 
 
 static func _mi(nm: String, mesh: ArrayMesh) -> MeshInstance3D:

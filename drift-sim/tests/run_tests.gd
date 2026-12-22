@@ -28,6 +28,7 @@ func _init() -> void:
 	test_ac_export()
 	test_ac_track_package()
 	test_ac_fast_lane()
+	test_road_spawn()
 	test_unreal_export()
 	await test_agent_tools()
 	test_kn5()
@@ -421,6 +422,44 @@ func test_ac_fast_lane() -> void:
 	DirAccess.make_dir_recursive_absolute(base.path_join("layout_x/ai"))
 	FileAccess.open(base.path_join("layout_x/ai/fast_lane.ai"), FileAccess.WRITE).store_buffer(_fake_fast_lane(7, 126, 100.0))
 	check(ExternalTrackLoader.find_fast_lane(base.path_join("trk.kn5")).ends_with("layout_x/ai/fast_lane.ai"), "fast lane: found in the layout folder next to the model")
+
+
+func test_road_spawn() -> void:
+	# A made-up road: 10 quads along +X (x 0..200), 8 m wide (z -4..4), rising 0.1 m per metre in y.
+	var tris := PackedVector3Array()
+	for i in 10:
+		var x0 := i * 20.0
+		var x1 := x0 + 20.0
+		var a := Vector3(x0, x0 * 0.1, -4)
+		var b := Vector3(x1, x1 * 0.1, -4)
+		var c := Vector3(x1, x1 * 0.1, 4)
+		var d := Vector3(x0, x0 * 0.1, 4)
+		tris.append_array(PackedVector3Array([a, b, c, a, c, d]))
+	check(RoadSpawn.on_road(tris, Vector3(50, 5.0, 1)), "road spawn: a point on the road is on the road")
+	check(not RoadSpawn.on_road(tris, Vector3(50, 5.0, 40)), "road spawn: a point 36 m beside the road is not")
+	check(not RoadSpawn.on_road(tris, Vector3(50, 40.0, 0)), "road spawn: a point far above the road is not")
+	var dummy := Vector3(100, 10.0, 90)   # a parking spot well off the road, facing along -Z (at a fence)
+	var r := RoadSpawn.derive(tris, dummy, Vector3(0, 0, -1))
+	check(r.ok, "road spawn: derives a spawn (%s)" % r.get("error", ""))
+	if r.ok:
+		var xf: Transform3D = r.transform
+		check(absf(xf.origin.z) <= 4.0 and xf.origin.x >= 0.0 and xf.origin.x <= 200.0, "road spawn: lands on the road (%s)" % xf.origin)
+		check(absf(xf.origin.y - (xf.origin.x * 0.1 + 0.5)) < 0.2, "road spawn: sits just above the surface (y %.2f at x %.1f)" % [xf.origin.y, xf.origin.x])
+		check(absf((-xf.basis.z).dot(Vector3.RIGHT)) > 0.98, "road spawn: faces along the road (%s)" % (-xf.basis.z))
+		check(r.elongation > 3.0, "road spawn: a long strip reads as elongated (%.1f)" % r.elongation)
+	var fwd := RoadSpawn.derive(tris, dummy, Vector3(1, 0, 0))
+	var back := RoadSpawn.derive(tris, dummy, Vector3(-1, 0, 0))
+	check(fwd.ok and back.ok and (-(fwd.transform as Transform3D).basis.z).dot(-(back.transform as Transform3D).basis.z) < -0.9, "road spawn: the preferred direction picks which way along the road")
+	check(not RoadSpawn.derive(PackedVector3Array(), Vector3.ZERO).ok, "road spawn: no road is an error, not a crash")
+	# With walls: a wall across the road at x = 30. A dummy preferring +X (into the wall) must still face the long way.
+	var wall := PackedVector3Array([Vector3(30, 2, -5), Vector3(30, 5, -5), Vector3(30, 5, 5), Vector3(30, 2, -5), Vector3(30, 5, 5), Vector3(30, 2, 5)])
+	var c := RoadSpawn.derive_clear(tris, wall, Vector3(10, 1.0, 0), Vector3(1, 0, 0))
+	check(c.ok, "road spawn (clear): derives (%s)" % c.get("error", ""))
+	if c.ok:
+		var cx: Transform3D = c.transform
+		var heading := -cx.basis.z
+		check(absf(heading.dot(Vector3.RIGHT)) > 0.95 and absf(cx.origin.z) <= 4.0, "road spawn (clear): on the road, along it (%s at %s)" % [heading, cx.origin])
+		check(c.run >= 60.0, "road spawn (clear): picks a long free run (%.0f m), not the 20 m to the wall" % c.run)
 
 
 func test_agent_tools() -> void:
