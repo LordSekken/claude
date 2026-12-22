@@ -979,13 +979,13 @@ void Vehicle::ComputeFfb(double dt) {
 			tau += (at - kp).Cross(force).Dot(axis);
 		}
 		steer_torque_ = -tau * steer_ratio_ - ffb_rim_damp * (steer_ratio_ > 0.0 ? ffb_steer_rate_ / steer_ratio_ : 0.0);
-		// Fitted on the owner's AC recordings (BDC Miata, Brooklyn; ac_replay ffb): AC's final_ff ~ column
-		// torque / 95 N m in slides and drifts (corr 0.87), linear.
+		// Fitted on the owner's AC recordings (BDC Miata and RX-7, Brooklyn; ac_replay ffb): AC's final_ff ~
+		// column torque / 95 N m, linear, at every wheel position (corr 0.91-0.93).
 		const double ax = std::pow(std::fabs(steer_torque_) / ffb_torque_ref, ffb_torque_exp);
 		const double x = steer_torque_ < 0.0 ? -ax : ax;
 		f = x / std::sqrt(std::sqrt(1.0 + x * x * x * x));
-		// Steering-angle shaping, fitted to AC's wheel force by wheel position (AC is flatter than our kingpin
-		// model across the wheel): 0.3x at centre, 1.0x from 0.4 of lock. Switch off with ffb_steer_shape = false.
+		// Optional steering-angle shaping, off by default: 0.3x at centre, 1.0x from 0.4 of lock. It was fitted to
+		// signed band averages, where left and right drifts cancel; sample by sample AC has no such drop.
 		if (ffb_steer_shape) f *= Clamp(0.25 + 1.85 * std::fabs(in.steer), 0.3, 1.0);
 	} else if (fz_sum > 1.0) {
 		// Heavier front (braking, bumps) = heavier rack, lighter when it unloads.
