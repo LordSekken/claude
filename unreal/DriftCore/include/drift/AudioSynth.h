@@ -140,7 +140,7 @@ private:
 	{
 		Svf SquealBp, ScrubBp, RumbleLp, CrunchBp;
 		Smooth Squeal, Scrub, Rumble, Pitch, Vibrato, Grain;
-		Noise Noise, Noise2;
+		Noise NoiseGen, NoiseGen2;
 		float Phase = 0.f;
 		float Detune = 1.f;
 		float GainL = 1.f, GainR = 1.f;
@@ -164,7 +164,7 @@ private:
 	// Engine state
 	Smooth RpmS, ThrS, LoadS, BoostS, ThrFastS, ThrSlowS, LimEnvS, BovAtkS, TurboLvlS, WhineS, RoadS;
 	Svf ExDc, ExRes1, ExRes2, ExLp1, ExLp2, IntakeBp, RaspBp, PopBp, TurboBp, BovBp, RoadLp;
-	Noise Noise, Noise2, PopNoise;
+	Noise NoiseGen, NoiseGen2, PopNoiseGen;
 	int NumHarm = 8;
 	int LastSlot = -1;
 	float LimPhase = 0.f;

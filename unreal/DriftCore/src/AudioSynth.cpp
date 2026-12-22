@@ -111,9 +111,9 @@ void AudioRenderer::Init(int InSampleRate)
 	PopDecay = ASExp(-1.f / (0.012f * Rate));
 	BovDecay = ASExp(-1.f / (0.22f * Rate));
 
-	Noise.S = 0x12345678u;
-	Noise2.S = 0x2468ACE1u;
-	PopNoise.S = 0x0BADF00Du;
+	NoiseGen.S = 0x12345678u;
+	NoiseGen2.S = 0x2468ACE1u;
+	PopNoiseGen.S = 0x0BADF00Du;
 
 	Engine.Configure(EngineSpec{});
 	ModelCtrl = EngineInputs{};
@@ -144,8 +144,8 @@ void AudioRenderer::Init(int InSampleRate)
 		V.Pitch.V = 1.f;
 		V.Vibrato.Init(0.03f, Rate);
 		V.Grain.Init(0.002f, Rate);
-		V.Noise.S = 0xA5A5A5A5u + 0x9E3779B9u * static_cast<uint32_t>(W + 1);
-		V.Noise2.S = 0x5A5A5A5Au + 0x7F4A7C15u * static_cast<uint32_t>(W + 1);
+		V.NoiseGen.S = 0xA5A5A5A5u + 0x9E3779B9u * static_cast<uint32_t>(W + 1);
+		V.NoiseGen2.S = 0x5A5A5A5Au + 0x7F4A7C15u * static_cast<uint32_t>(W + 1);
 		V.Detune = ASWheelDetune[W];
 		V.bActive = false;
 	}
@@ -273,9 +273,9 @@ void AudioRenderer::BlockControl(const AudioParams& P, const AudioConfig& C, int
 		V.GainR = 1.41421356f * ASSin(Ang);
 		if ((BlockCount & 31u) == 0u)
 		{
-			V.VibT = V.Noise2.Next();                // ~20 ms random wobble of the squeal
+			V.VibT = V.NoiseGen2.Next();                // ~20 ms random wobble of the squeal
 		}
-		const float G = V.Noise2.Next01();
+		const float G = V.NoiseGen2.Next01();
 		V.GrainT = G * G * G;                        // sparse gravel hits
 		V.bActive = V.SquealT + V.ScrubT + V.RumbleT > 1e-4f || V.Squeal.V + V.Scrub.V + V.Rumble.V > 1e-4f;
 		if (V.bActive)
@@ -352,9 +352,9 @@ float AudioRenderer::EngineSample(const AudioParams& P, const AudioConfig& C, in
 			{
 				Chance = 0.06f * ASSmoothStep(2500.f, 6500.f, Rpm) * ASExp(-OverrunTime / 1.5f);
 			}
-			if (Chance > 0.f && PopNoise.Next01() < Chance)
+			if (Chance > 0.f && PopNoiseGen.Next01() < Chance)
 			{
-				PopEnv = ASMax(PopEnv, 0.4f + 0.6f * PopNoise.Next01());
+				PopEnv = ASMax(PopEnv, 0.4f + 0.6f * PopNoiseGen.Next01());
 			}
 		}
 	}
@@ -382,7 +382,7 @@ float AudioRenderer::EngineSample(const AudioParams& P, const AudioConfig& C, in
 	Add *= 0.5f;
 
 	// Crackle: a short noise burst; part of it goes through the pipe as a thump.
-	const float PopN = PopNoise.Next();
+	const float PopN = PopNoiseGen.Next();
 	PopEnv = PopEnv > 1e-5f ? PopEnv * PopDecay : 0.f;
 	const float Pop = PopEnv * PopN * C.CrackleGain;
 
@@ -391,7 +391,7 @@ float AudioRenderer::EngineSample(const AudioParams& P, const AudioConfig& C, in
 	Ex = 0.5f * Ex + 1.1f * ExRes1.Band(Ex) + 0.6f * ExRes2.Band(Ex);
 	Ex = ExLp2.Low(ExLp1.Low(Ex));
 
-	const float N1 = Noise.Next(), N2 = Noise2.Next();
+	const float N1 = NoiseGen.Next(), N2 = NoiseGen2.Next();
 	const float RpmN = ASClamp(Rpm / ASRpmRef, 0.f, 1.2f);
 	// Rasp: turbulent noise riding on each exhaust pulse.
 	const float Rasp = 4.f * RaspBp.Band(N1 * RawPulse);
@@ -431,7 +431,7 @@ void AudioRenderer::TyreSample(const AudioConfig& C, float& L, float& R)
 	const float Road = RoadS.Tick(RoadT);
 	if (Road > 1e-5f)
 	{
-		const float RoadOut = 3.f * Road * RoadLp.Low(Noise2.Next());
+		const float RoadOut = 3.f * Road * RoadLp.Low(NoiseGen2.Next());
 		L += RoadOut;
 		R += RoadOut;
 	}
@@ -448,7 +448,7 @@ void AudioRenderer::TyreSample(const AudioConfig& C, float& L, float& R)
 		const float Pt = V.Pitch.Tick(V.PitchT);
 		const float Vib = V.Vibrato.Tick(V.VibT);
 		const float Gr = V.Grain.Tick(V.GrainT);
-		const float N = V.Noise.Next();
+		const float N = V.NoiseGen.Next();
 		float Out = 4.f * C.ScrubGain * Sc * V.ScrubBp.Band(N);
 		if (Sq > 1e-5f)
 		{
@@ -462,7 +462,7 @@ void AudioRenderer::TyreSample(const AudioConfig& C, float& L, float& R)
 		}
 		if (Rb > 1e-5f)
 		{
-			Out += C.OffRoadGain * Rb * (6.f * V.RumbleLp.Low(N) + 3.f * Gr * V.CrunchBp.Band(V.Noise2.Next()));
+			Out += C.OffRoadGain * Rb * (6.f * V.RumbleLp.Low(N) + 3.f * Gr * V.CrunchBp.Band(V.NoiseGen2.Next()));
 		}
 		Out *= TyreScale;
 		L += Out * V.GainL;
