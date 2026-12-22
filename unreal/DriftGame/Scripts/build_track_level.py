@@ -26,9 +26,9 @@ MAT_DIR = "/Game/DriftMaterials"
 
 # surface -> (Poly Haven asset, resolution, colour tint)
 SURFACES = {
-    # Coarse grey aggregate (visible stones up close), not the smooth racetrack scan.
-    "asphalt": ("clean_asphalt", "4k", None),
-    "grass": ("leafy_grass", "2k", (0.72, 1.0, 0.55)),
+    # Worn, cracked road with visible aggregate, not the smooth clean scan.
+    "asphalt": ("asphalt_04", "4k", None),
+    "grass": ("leafy_grass", "4k", (0.72, 1.0, 0.55)),
     "dirt": ("forest_ground_04", "2k", None),
     "gravel": ("gravel_floor_02", "2k", None),
     "concrete": ("brushed_concrete_03", "2k", None),
@@ -66,17 +66,25 @@ def fetch(url):
 
 
 def download_surface(asset, res):
-    """Returns {map: local jpg path} and the real-world tile size in metres."""
+    """Returns ({tile_m, maps}, fresh) with the real-world tile size in metres."""
     folder = os.path.join(TEX_CACHE, asset)
     os.makedirs(folder, exist_ok=True)
     meta_path = os.path.join(folder, "meta.json")
+    meta = None
     if os.path.exists(meta_path):
         with open(meta_path) as f:
             meta = json.load(f)
-    else:
+        # Re-download when the requested resolution (or source) changed.
+        if meta.get("res") != res or meta.get("asset") != asset:
+            meta = None
+        elif not all(os.path.exists(p) for p in meta.get("maps", {}).values()):
+            meta = None
+    fresh = False
+    if meta is None:
         files = json.loads(fetch("https://api.polyhaven.com/files/" + asset))
         info = json.loads(fetch("https://api.polyhaven.com/info/" + asset))
-        meta = {"tile_m": float((info.get("dimensions") or [2000])[0]) / 1000.0, "maps": {}}
+        meta = {"asset": asset, "res": res,
+                "tile_m": float((info.get("dimensions") or [2000])[0]) / 1000.0, "maps": {}}
         for key, poly in (("D", "Diffuse"), ("N", "nor_dx"), ("R", "Rough")):
             path = os.path.join(folder, "T_%s_%s.jpg" % (asset, key))
             log("downloading %s %s (%s)..." % (asset, poly, res))
@@ -85,18 +93,22 @@ def download_surface(asset, res):
             meta["maps"][key] = path
         with open(meta_path, "w") as f:
             json.dump(meta, f)
-    return meta
+        fresh = True
+    return meta, fresh
 
 
-def import_texture(path, dest, normal=False, linear=False):
+def import_texture(path, dest, normal=False, linear=False, force=False):
     name = os.path.splitext(os.path.basename(path))[0]
     existing = dest + "/" + name
     if eal.does_asset_exist(existing):
-        return eal.load_asset(existing)
+        if not force:
+            return eal.load_asset(existing)
+        eal.delete_asset(existing)
     task = unreal.AssetImportTask()
     task.set_editor_property("filename", path)
     task.set_editor_property("destination_path", dest)
     task.set_editor_property("automated", True)
+    task.set_editor_property("replace_existing", True)
     task.set_editor_property("save", True)
     asset_tools.import_asset_tasks([task])
     tex = eal.load_asset(existing)
@@ -124,38 +136,40 @@ def new_material(name):
 
 def surface_material(surf):
     asset, res, tint = SURFACES[surf]
-    meta = download_surface(asset, res)
+    meta, fresh = download_surface(asset, res)
     tex_dir = MAT_DIR + "/Textures"
-    d = import_texture(meta["maps"]["D"], tex_dir)
-    n = import_texture(meta["maps"]["N"], tex_dir, normal=True)
-    r = import_texture(meta["maps"]["R"], tex_dir, linear=True)
+    d = import_texture(meta["maps"]["D"], tex_dir, force=fresh)
+    n = import_texture(meta["maps"]["N"], tex_dir, normal=True, force=fresh)
+    r = import_texture(meta["maps"]["R"], tex_dir, linear=True, force=fresh)
     mat = new_material("M_" + surf.capitalize())
     E = unreal
     node = lambda cls, x, y: mel.create_material_expression(mat, cls, x, y)
     link = mel.connect_material_expressions
     # UVs from world position (top-down), scaled to the scan's real size: no
-    # stretching however the road mesh is laid out. Three scales:
+    # stretching however the road mesh is laid out. Four scales:
     #   base   - the scan at real size
-    #   detail - 4x denser, faded in within ~15 m: stones/pebbles up close
-    #   macro  - ~14x larger, gentle light/dark variation so it doesn't tile
+    #   detail - ~3.6x denser, faded in within ~14 m: stones/pebbles up close
+    #   alt    - 0.81x base, blended in by the macro noise so the base grid never lines up
+    #   macro  - ~17x larger, light/dark and dry/wet roughness variation so it doesn't tile
     wp = node(E.MaterialExpressionWorldPosition, -1700, 0)
     mask = node(E.MaterialExpressionComponentMask, -1550, 0)
     mask.set_editor_property("r", True)
     mask.set_editor_property("g", True)
     link(wp, "", mask, "")
+    tile = max(meta["tile_m"], 0.5) * 100.0
     def scaled(k, y):
         m = node(E.MaterialExpressionMultiply, -1400, y)
-        m.set_editor_property("const_b", k / (max(meta["tile_m"], 0.5) * 100.0))
+        m.set_editor_property("const_b", k / tile)
         link(mask, "", m, "A")
         return m
-    uv_base, uv_detail, uv_macro = scaled(1.0, 0), scaled(4.0, 200), scaled(0.07, 400)
-    # fade: 0 at the camera .. 1 from 15 m away
+    uv_base, uv_detail, uv_alt, uv_macro = scaled(1.0, 0), scaled(3.6, 150), scaled(0.81, 300), scaled(0.06, 450)
+    # fade: 0 at the camera .. 1 from 14 m away
     cam = node(E.MaterialExpressionCameraPositionWS, -1700, 700)
     dist = node(E.MaterialExpressionDistance, -1550, 700)
     link(cam, "", dist, "A")
     link(wp, "", dist, "B")
     div = node(E.MaterialExpressionDivide, -1400, 700)
-    div.set_editor_property("const_b", 1500.0)
+    div.set_editor_property("const_b", 1400.0)
     link(dist, "", div, "A")
     fade = node(E.MaterialExpressionSaturate, -1250, 700)
     link(div, "", fade, "")
@@ -167,21 +181,34 @@ def surface_material(surf):
         link(uv, "", t, "UVs")
         return t
 
-    def near_far(near, far, out, y):
+    def near_far(near, far, out, y, alpha=None):
         l = node(E.MaterialExpressionLinearInterpolate, -650, y)
         link(near, out, l, "A")
         link(far, out, l, "B")
-        link(fade, "", l, "Alpha")
+        link(fade if alpha is None else alpha, "", l, "Alpha")
         return l
 
     color = E.MaterialSamplerType.SAMPLERTYPE_COLOR
-    albedo = near_far(sample(d, uv_detail, -500, color), sample(d, uv_base, -300, color), "RGB", -400)
-    macro = sample(d, uv_macro, -700, color)
+    s_detail = sample(d, uv_detail, -500, color)
+    s_base = sample(d, uv_base, -300, color)
+    s_alt = sample(d, uv_alt, -800, color)
+    albedo = near_far(s_detail, s_base, "RGB", -400)
+    macro = sample(d, uv_macro, -1050, color)
+    # Blend base-scale and alt-scale tiles by smooth macro noise: breaks the visible repeat grid.
+    msub = node(E.MaterialExpressionAdd, -800, -1050)
+    msub.set_editor_property("const_b", -0.45)
+    link(macro, "R", msub, "A")
+    mmul = node(E.MaterialExpressionMultiply, -700, -1050)
+    mmul.set_editor_property("const_b", 4.0)
+    link(msub, "", mmul, "A")
+    blend = node(E.MaterialExpressionSaturate, -600, -1050)
+    link(mmul, "", blend, "")
+    albedo = near_far(albedo, s_alt, "RGB", -400, alpha=blend)
     mscale = node(E.MaterialExpressionMultiply, -800, -700)
-    mscale.set_editor_property("const_b", 0.5)
+    mscale.set_editor_property("const_b", 0.52)
     link(macro, "R", mscale, "A")
     mbias = node(E.MaterialExpressionAdd, -650, -700)
-    mbias.set_editor_property("const_b", 0.75)
+    mbias.set_editor_property("const_b", 0.72)
     link(mscale, "", mbias, "A")
     shaded = node(E.MaterialExpressionMultiply, -450, -500)
     link(albedo, "", shaded, "A")
@@ -202,7 +229,19 @@ def surface_material(surf):
     # the material fails to compile and renders as the default checkerboard.
     masks = E.MaterialSamplerType.SAMPLERTYPE_MASKS
     rough = near_far(sample(r, uv_detail, 350, masks), sample(r, uv_base, 500, masks), "R", 425)
-    mel.connect_material_property(rough, "", unreal.MaterialProperty.MP_ROUGHNESS)
+    # Macro wet/dry variation: roughness follows the large-scale noise (0.82 .. 1.16x).
+    rw = node(E.MaterialExpressionMultiply, -800, 560)
+    rw.set_editor_property("const_b", 0.34)
+    link(macro, "R", rw, "A")
+    rb = node(E.MaterialExpressionAdd, -700, 560)
+    rb.set_editor_property("const_b", 0.82)
+    link(rw, "", rb, "A")
+    rmul = node(E.MaterialExpressionMultiply, -500, 480)
+    link(rough, "", rmul, "A")
+    link(rb, "", rmul, "B")
+    rsat = node(E.MaterialExpressionSaturate, -350, 480)
+    link(rmul, "", rsat, "")
+    mel.connect_material_property(rsat, "", unreal.MaterialProperty.MP_ROUGHNESS)
     mel.recompile_material(mat)
     eal.save_loaded_asset(mat)
     return mat
