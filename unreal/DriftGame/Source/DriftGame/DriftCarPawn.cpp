@@ -155,7 +155,17 @@ void ADriftCarPawn::StartLocal()
 		GConfig->GetFloat(TEXT("DriftWheel"), TEXT("FfbStrengthPct"), Pct, GGameIni);
 		Vehicle->ffb_torque_ref = Vehicle->Spec().ffb_torque_ref * 100.0 / FMath::Clamp(Pct, 30.f, 250.f);
 	}
-	ResetCar(GetActorLocation(), GetActorRotation().Yaw);
+	{
+		// The track's racing line (if exported): spawn on it, facing along it. No file = the PlayerStart as before.
+		FVector SpawnAt = GetActorLocation();
+		float SpawnAtYaw = GetActorRotation().Yaw;
+		const FString Map = UWorld::RemovePIEPrefix(GetWorld()->GetMapName());
+		if (Line.Load(FPaths::Combine(FPaths::ProjectDir(), TEXT("Tracks"), Map, TEXT("racing_line.json"))))
+		{
+			PlaceOnLine(SpawnAt, SpawnAtYaw, TEXT("spawn"));
+		}
+		ResetCar(SpawnAt, SpawnAtYaw);
+	}
 	LastOnRoad = SpawnLocation = GetActorLocation();
 	LastOnRoadYaw = SpawnYaw = GetActorRotation().Yaw;
 	LowestY = Vehicle->Origin().y - 300.0;
@@ -676,6 +686,11 @@ void ADriftCarPawn::Tick(float DeltaSeconds)
 		ResetCar(LastOnRoad, LastOnRoadYaw);
 	}
 	SetActorLocationAndRotation(DriftUE::Pos(Vehicle->Origin()), DriftUE::Rot(Vehicle->Rotation()));
+	if (Line.IsValid())
+	{
+		LineIndex = Line.Track(Vehicle->Origin(), LineIndex, LineDistance);
+		LineSpeed = LineDistance < 40.0 ? Line.SpeedAt(LineIndex) : -1.f;
+	}
 	SyncVisuals(DeltaSeconds);
 	if (Telemetry)
 	{
@@ -781,9 +796,34 @@ void ADriftCarPawn::SetCamera(int32 Mode)
 	Body->SetVisibility(!bCockpit || bHasModel);
 }
 
+bool ADriftCarPawn::PlaceOnLine(FVector& Location, float& Yaw, const TCHAR* Why)
+{
+	constexpr double MaxSnapM = 60.0;   // further than this from the line (off track, wrong area): leave the car where it is
+	if (!Line.IsValid())
+	{
+		return false;
+	}
+	double Dist = 0.0;
+	const int32 I = Line.Nearest(DriftUE::CorePos(Location), Dist);
+	if (Dist > MaxSnapM)
+	{
+		UE_LOG(LogDrift, Log, TEXT("Racing line: %s is %.0f m from the line - not snapping"), Why, Dist);
+		return false;
+	}
+	const FVector Fwd = DriftUE::Dir(Line.DirectionAt(I));
+	Location = DriftUE::Pos(Line.PointAt(I));
+	Yaw = FMath::RadiansToDegrees(FMath::Atan2(Fwd.Y, Fwd.X));
+	LineIndex = I;
+	UE_LOG(LogDrift, Log, TEXT("Racing line: %s snapped to point %d of %d (%.1f m from the car), yaw %.1f, target %.0f km/h"), Why, I, Line.Num(), Dist, Yaw, Line.SpeedAt(I) * 3.6f);
+	return true;
+}
+
 void ADriftCarPawn::OnReset()
 {
-	ResetCar(GetActorLocation(), GetActorRotation().Yaw);
+	FVector At = GetActorLocation();
+	float Yaw = GetActorRotation().Yaw;
+	PlaceOnLine(At, Yaw, TEXT("reset"));
+	ResetCar(At, Yaw);
 }
 
 void ADriftCarPawn::OnResetToSpawn()

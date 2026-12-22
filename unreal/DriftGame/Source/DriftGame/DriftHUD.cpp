@@ -32,6 +32,10 @@ void ADriftHUD::DrawHUD()
 		DrawText(TEXT("GRIND - clutch / rev-match"), FLinearColor(1.f, 0.25f, 0.15f), X + 300.f, Y - 22.f, Small, 1.2f);
 	}
 	DrawText(Car->bAutoShift ? TEXT("AUTO") : TEXT("MANUAL"), Dim, X + 300.f, Y + 10.f, Small, 1.2f);
+	if (Car->GetLineTargetSpeed() >= 0.f)
+	{
+		DrawText(FString::Printf(TEXT("line %d km/h"), FMath::RoundToInt(Car->GetLineTargetSpeed() * 3.6f)), Dim, X + 300.f, Y + 40.f, Small, 1.2f);
+	}
 
 	// Rev bar, red past 90 % of the limiter.
 	const double Limiter = V->Spec().limiter_rpm;

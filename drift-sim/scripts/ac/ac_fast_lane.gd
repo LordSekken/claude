@@ -231,3 +231,11 @@ func to_rows(stride := 1) -> Array:
 	for i in range(0, count, stride):
 		out.append([snappedf(points[i].x, 0.01), snappedf(points[i].y, 0.01), snappedf(points[i].z, 0.01), snappedf(speed[i], 0.1)])
 	return out
+
+
+## Writes the racing_line.json DriftGame reads (Tracks/<map>/racing_line.json): rows [x, y, z, speed m/s] in the
+## exported glTF frame (the same frame as the track's .glb), every `stride`-th point.
+func save_json(path: String, stride := 2) -> bool:
+	return JsonUtil.save_file(path, {
+		"format": "drift_lab_racing_line_1", "closed": closed, "length": total_length, "speed_source": speed_source,
+		"columns": ["x", "y", "z", "speed_ms"], "points": to_rows(stride)})

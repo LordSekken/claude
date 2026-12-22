@@ -12,6 +12,7 @@
 #include "DriftTelemetry.h"
 #include "DriftWheel.h"
 #include "DriftChronoBackend.h"
+#include "DriftRacingLine.h"
 #include "DriftCarPawn.generated.h"
 
 /** What other players see of a car: sent ~30x/s by its owner, interpolated elsewhere. */
@@ -109,6 +110,9 @@ public:
 	int32 GetGraphicsPreset() const { return GraphicsPreset; }
 	/** "Chrono" or "DriftCore", and the physics time of the last frame. */
 	FString GetPhysicsName() const { return Chrono ? TEXT("Chrono") : TEXT("DriftCore"); }
+	/** Racing line target speed at the car in m/s, or -1 when the track has no line or the car is far from it. */
+	float GetLineTargetSpeed() const { return LineSpeed; }
+	bool HasRacingLine() const { return Line.IsValid(); }
 	double GetPhysicsMs() const { return Chrono ? Chrono->LastStepMs() : 0.0; }
 	double GetPhysicsShownUntil() const { return PhysicsShownUntil; }
 	/** Wheel force message ("Wheel force 110%") and until when to show it. */
@@ -130,6 +134,8 @@ private:
 	void PushSnapshot(const FDriftNetState& State);
 	bool LoadModel(const FString& ModelId);
 	void ResetCar(const FVector& Location, float Yaw);
+	/** Moves Location/Yaw to the nearest racing line point, facing along it; false (unchanged) if there is no line or it is too far. */
+	bool PlaceOnLine(FVector& Location, float& Yaw, const TCHAR* Why);
 	void CreateInput();
 	void ReadInput(float DeltaSeconds);
 	bool ReadWheel();
@@ -195,6 +201,10 @@ private:
 	FVector SteerAxis = FVector::ForwardVector;   // Unreal frame, through the steering wheel hub
 	double SteerRatio = 8.0;          // steering wheel turns per road-wheel turn
 	FRotator ChaseRotation = FRotator::ZeroRotator;
+	FDriftRacingLine Line;       // Tracks/<map>/racing_line.json, loaded once in StartLocal
+	int32 LineIndex = 0;
+	double LineDistance = 0.0;   // m from the car to the line
+	float LineSpeed = -1.f;
 	FVector LastOnRoad = FVector::ZeroVector;
 	FVector SpawnLocation = FVector::ZeroVector;
 	float SpawnYaw = 0.f;

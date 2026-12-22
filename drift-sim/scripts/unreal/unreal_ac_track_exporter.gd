@@ -147,9 +147,7 @@ static func export_track(track_path: String, out_dir: String, track_name := "", 
 	if err != OK:
 		return {"ok": false, "message": "glTF export failed (error %d)" % err}
 	if line != null:
-		JsonUtil.save_file(dir.path_join("racing_line.json"), {
-			"format": "drift_lab_racing_line_1", "closed": line.closed, "length": line.total_length, "speed_source": line.speed_source,
-			"columns": ["x", "y", "z", "speed_ms"], "points": line.to_rows(2)})
+		line.save_json(dir.path_join("racing_line.json"))
 	JsonUtil.save_file(dir.path_join("track.json"), {
 		"format": "drift_lab_unreal_track_1", "id": id, "name": track_name,
 		"source": "assetto_corsa", "keep_materials": true, "meshes": counts,
