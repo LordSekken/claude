@@ -380,7 +380,8 @@ void TestFfbDirection() {
 }
 
 void TestFfbParked() {
-	// Stopped with the wheel turned: no tyre torque shoving the wheel, a centring spring instead.
+	// Stopped with the wheel turned: no tyre torque shoving the wheel. AC has only a constant force and a
+	// damper effect (InputDevice::initFF), so there is no steering spring; the damper holds the rim (1 at rest).
 	FlatWorld w;
 	Vehicle v = Settled(TestCar(), w);
 	v.in.direct_steer = true;
@@ -388,7 +389,8 @@ void TestFfbParked() {
 	double worst = 0.0;
 	Run(1.0, v, w, [&](double) { worst = std::fmax(worst, std::fabs(v.FfbForce())); });
 	CHECK(worst < 0.05, "parked steering force %g", worst);
-	CHECK(v.FfbSpring() > 0.1, "parked spring %g", v.FfbSpring());
+	CHECK(v.FfbSpring() == 0.0, "AC has no spring effect: %g", v.FfbSpring());
+	CHECK(v.FfbDamper() > 0.9, "parked damper %g", v.FfbDamper());
 }
 
 // A plain double wishbone (our own numbers): KPI ~6 deg, caster ~4 deg, short upper arm (camber gain in
@@ -634,7 +636,8 @@ void TestFfbLightOnCentre() {
 }
 
 void TestFfbLowSpeedFade() {
-	// ACC: the whole force fades in from 1 to 6 km/h; full by walking-plus pace.
+	// AC sendFF / MIN_FF ramp clamp((kmh - 1) * 0.2, 0, 1): 0 parked, full by 6 km/h. AC uses it on the
+	// minimum-force floor only; DriftCore also passes it to the helper for its optional deadzone lift.
 	FlatWorld w;
 	Vehicle v = Settled(TestCar(), w);
 	Run(0.5, v, w);
@@ -643,6 +646,55 @@ void TestFfbLowSpeedFade() {
 	v.in.auto_shift = true;
 	Run(4.0, v, w);
 	CHECK(v.FfbFade() > 0.99, "fade at %g km/h: %g", v.Speed() * 3.6, v.FfbFade());
+}
+
+void TestFfbMinForceBeforeGain() {
+	// AC sendFF: minimum-force floor is applied before the gain and the post-process curve. With gain 0.5 and
+	// min_force 0.2 a tiny column torque must leave the wheel at 0.5 x 0.2 = 0.10, not 0.20.
+	FlatWorld w;
+	Vehicle base = Settled(KinCar(), w);
+	base.ffb.gain = 0.5;
+	base.ffb.min_force = 0.2;
+	base.ffb.dynamic_damping = 0.0;
+	base.ffb.road_effects = 0.0;
+	base.ffb.kerb_effects = 0.0;
+	base.ffb.slip_effects = 0.0;
+	base.in.throttle = 0.5;
+	base.in.auto_shift = true;
+	base.in.direct_steer = true;
+	Run(4.0, base, w);
+	for (const double steer : {0.002, -0.002}) {
+		Vehicle v = base;
+		v.in.steer = steer;
+		Run(0.5, v, w);
+		const double raw = v.ffb.gain * v.SteerTorque() / v.ffb_torque_ref;
+		const double expected = (raw < 0.0 ? -1.0 : 1.0) * v.ffb.gain * v.ffb.min_force;
+		CHECK(std::fabs(v.FfbForce() - expected) < 0.01, "steer %+.3f: floor before gain says %.3f, got %.3f", steer, expected, v.FfbForce());
+	}
+}
+
+void TestFfbNoWholeForceFade() {
+	// AC has no whole-force 1 -> 6 km/h fade: at 4.32 km/h (above AC's 3 km/h low-speed gain) the column
+	// torque scales with gain only, though the MIN_FF ramp (FfbFade) is 0.66 there.
+	FlatWorld w;
+	Vehicle v = Settled(KinCar(), w);
+	v.ffb.gain = 0.5;
+	v.ffb.min_force = 0.0;
+	v.ffb.dynamic_damping = 0.0;
+	v.ffb.road_effects = 0.0;
+	v.ffb.kerb_effects = 0.0;
+	v.ffb.slip_effects = 0.0;
+	v.in.steer = 0.02;
+	Vehicle::ExternalState s{};
+	s.origin = v.Origin();
+	s.rot = v.Rotation();
+	s.vel = v.Forward() * 1.2;   // 4.32 km/h
+	s.steer_torque = 20.0;      // N m
+	s.steer_torque_ref = 100.0; // full scale
+	for (int i = 0; i < 60; ++i) v.ApplyExternal(s, 1.0 / 480.0);
+	const double expected = 0.5 * 20.0 / 100.0;
+	CHECK(std::fabs(v.FfbFade() - (4.32 - 1.0) * 0.2) < 0.01, "ramp at 4.32 km/h: %g", v.FfbFade());
+	CHECK(std::fabs(v.FfbForce() - expected) < 0.005, "low speed force %.3f, gain x torque says %.3f", v.FfbForce(), expected);
 }
 
 void TestFfbKerbRumble() {
@@ -1611,7 +1663,8 @@ void TestFfbAcAccSettings() {
 		const double ac_style = tiny(0.0), floored = tiny(0.13);
 		std::printf("  small steer force: min force 0 -> %.3f, 0.13 -> %.3f\n", ac_style, floored);
 		CHECK(ac_style < 0.05, "no floor (AC MIN_FF 0): small force stays small: %.3f", ac_style);
-		CHECK(std::fabs(floored - 0.13) < 0.005, "min-force floor 0.13 lifts it: %.3f", floored);
+		// AC sendFF: the floor is applied before the 0.90 gain, so 0.13 -> 0.117.
+		CHECK(std::fabs(floored - 0.90 * 0.13) < 0.005, "min-force floor 0.13 before gain lifts it: %.3f", floored);
 	}
 	// LUT post-process (AC ff_post_process.ini, g920.lut format): |x| -> value, sign kept.
 	{
@@ -2092,6 +2145,8 @@ int main() {
 		{"frame rate", TestFrameRateIndependent},
 		{"ffb direction", TestFfbDirection},
 		{"ffb parked", TestFfbParked},
+		{"ffb min force before gain", TestFfbMinForceBeforeGain},
+		{"ffb no whole-force fade", TestFfbNoWholeForceFade},
 		{"ffb drift self-steer", TestFfbDriftSelfSteer},
 		{"kinematics", TestKinematics},
 		{"ac suspension", TestAcSuspension},

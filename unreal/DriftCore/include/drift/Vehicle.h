@@ -281,7 +281,7 @@ public:
 	double FfbForce() const { return ffb_force_; }
 	double SteerTorque() const { return steer_torque_; }   // N m at the column (kinematic steering)
 	double FfbDamper() const { return ffb_damper_; }
-	double FfbSpring() const { return ffb_spring_; }   // 0..1 centring spring (strong when parked)
+	double FfbSpring() const { return ffb_spring_; }   // always 0: AC has no spring effect (constant force + damper only)
 	// Vibrations on top of FfbForce, for the wheel driver to synthesise at its own (kHz) rate - at
 	// frame rate they would alias. AC builds the same three (Car::pollControls): kerb rumble, road buzz,
 	// tyre slip. Summed by the driver.
@@ -295,8 +295,8 @@ public:
 	// Strongest vibration (older single-channel wheel drivers).
 	double FfbVibAmp() const { return ffb_vib_amp_; }
 	double FfbVibHz() const { return ffb_vib_hz_; }
-	// Low-speed fade-in of the whole force, 0..1 (ACC: 1 -> 6 km/h); the wheel driver scales its
-	// minimum-force lift by it too so a parked wheel doesn't buzz.
+	// ACC sendFF / AC MIN_FF ramp clamp((kmh - 1) * 0.2, 0, 1). AC applies it to the minimum-force
+	// floor only; DriftCore also scales the helper's optional deadzone lift by it.
 	double FfbFade() const { return ffb_fade_; }
 	// Force feedback settings, same names and ranges as AC (controls.ini, ff_post_process.ini,
 	// assetto_corsa.ini) and ACC (Controls menu: Gain, Minimum force, Dynamic damping, Road effects,
@@ -387,7 +387,7 @@ private:
 	void ComputeFfb(double dt);
 	// Shared by both FFB paths: low-speed fade, body heave and steering rate, vibrations (AC shapes).
 	void FfbCommon(double dt);
-	// AC/ACC force chain pieces: post-process (LUT or gamma), then gain, min-force floor, low-speed gain.
+	// AC force chain: low-speed gain, min-force floor, gain, then post-process (LUT or gamma).
 	double FfbPost(double x) const;
 	double FfbShape(double x, double speed_kmh) const;
 	// ACC dynamic damping / AC gyro: column torque (N m) opposing the steering rate, grows with wheel spin.

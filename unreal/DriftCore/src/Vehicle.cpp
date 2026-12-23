@@ -863,9 +863,9 @@ void Vehicle::ApplyExternal(const ExternalState& s, double dt) {
 	const Vec3 v_flat = vel_ - up * vel_.Dot(up);
 	drift_angle_ = v_flat.Length() > 2.0 ? Rad2Deg(std::atan2(v_flat.Dot(right), v_flat.Dot(fwd))) : 0.0;
 
-	// Force feedback: the same AC/ACC chain as ComputeFfb (filter, dynamic damping, gain, curve,
-	// min-force floor, low-speed gain). rack_force_ref <= 0 and steer_torque_ref <= 0 selects our own
-	// kingpin torque (ComputeFfb).
+	// Force feedback: the same AC chain as ComputeFfb (filter, dynamic damping, low-speed gain,
+	// min-force floor, gain, post-process curve). rack_force_ref <= 0 and steer_torque_ref <= 0 selects
+	// our own kingpin torque (ComputeFfb).
 	if (s.rack_force_ref <= 0.0 && s.steer_torque_ref <= 0.0) {
 		ComputeFfb(dt);
 		return;
@@ -889,7 +889,7 @@ void Vehicle::ApplyExternal(const ExternalState& s, double dt) {
 	}
 	ffb_force_ = Clamp(f, -1.0, 1.0);
 	ffb_damper_ = Clamp(ffb.damper_gain, 0.0, 1.0) * Lerp(Clamp(ffb.damper_min_level, 0.0, 1.0), 1.0, Clamp(1.0 - speed * 3.6 / 10.0, 0.0, 1.0));
-	ffb_spring_ = Lerp(0.12, 0.0, Clamp(speed / 5.0, 0.0, 1.0));
+	ffb_spring_ = 0.0;   // AC has no spring effect (InputDevice::initFF: constant force + damper only)
 }
 
 double Vehicle::FfbFilter(double col, double dt) {
@@ -956,16 +956,17 @@ double Vehicle::FfbPost(double x) const {
 }
 
 double Vehicle::FfbShape(double x, double speed_kmh) const {
-	// AC/ACC order: gain, post-process curve (LUT or gamma), minimum-force floor (ramped in over
-	// 1 -> 6 km/h), AC low-speed gain below 3 km/h, then the ACC whole-force fade.
-	x *= Clamp(ffb.gain, 0.0, 2.0);
-	x = FfbPost(x);
-	const double m = Clamp(ffb.min_force, 0.0, 0.5) * ffb_fade_;
-	if (std::fabs(x) < m) x = x < 0.0 ? -m : (x > 0.0 ? m : 0.0);
+	// AC order (Car::onTyresStepCompleted -> DICarControl::sendFF -> FFPostProcessor):
+	// 1. LOW_SPEED_FF reduction below 3 km/h on lastFF, 2. minimum-force floor ramped in over
+	// 1 -> 6 km/h (clamp((kmh - 1) * 0.2)) before the gain, 3. gain, 4. post-process LUT/gamma.
+	// AC has no whole-force low-speed fade; ffb_fade_ stays for the helper's deadzone lift only.
 	if (ffb.low_speed_kmh > 1e-6 && speed_kmh < ffb.low_speed_kmh) {
 		x *= Lerp(Clamp(ffb.low_speed_min, 0.0, 1.0), 1.0, Clamp(speed_kmh / ffb.low_speed_kmh, 0.0, 1.0));
 	}
-	return x * ffb_fade_;
+	const double m = Clamp(ffb.min_force, 0.0, 0.5) * ffb_fade_;
+	if (std::fabs(x) < m) x = x < 0.0 ? -m : (x > 0.0 ? m : 0.0);
+	x *= Clamp(ffb.gain, 0.0, 2.0);
+	return FfbPost(x);
 }
 
 bool Vehicle::LoadFfbLut(const char* path) {
@@ -995,8 +996,8 @@ bool Vehicle::LoadFfbLut(const char* path) {
 void Vehicle::FfbCommon(double dt) {
 	const double speed = Speed();
 	const double kmh = speed * 3.6;
-	// ACC (sendFF): the whole force fades in from 1 to 6 km/h - below that the tyres' creep (camber,
-	// rolling back) would shove a parked wheel.
+	// ACC sendFF / AC MIN_FF ramp: clamp((kmh - 1) * 0.2, 0, 1). AC uses it on the minimum-force floor
+	// only (no whole-force fade). DriftCore also passes it to the helper for its optional deadzone lift.
 	ffb_fade_ = Clamp((kmh - 1.0) * 0.2, 0.0, 1.0);
 
 	// Vertical acceleration (body heave) for the AC road buzz, smoothed over 20 ms.
@@ -1247,7 +1248,7 @@ void Vehicle::ComputeFfb(double dt) {
 		const double drop = Clamp((std::fabs(in.steer) - s0) / (1.0 - s0), 0.0, 1.0);
 		x *= 1.0 - Clamp(ffb.steer_fall, 0.0, 1.0) * drop;
 	}
-	// Shared AC/ACC chain: gain -> post-process curve -> min-force floor -> low-speed gain -> fade.
+	// AC chain: low-speed gain -> min-force floor -> gain -> post-process curve (FfbShape).
 	double f = FfbShape(x, speed * 3.6) + rumble;
 	if (ffb_jolt_t_ > 0.0) {
 		ffb_jolt_t_ -= dt;
@@ -1256,7 +1257,7 @@ void Vehicle::ComputeFfb(double dt) {
 	ffb_force_ = Clamp(f, -1.0, 1.0);
 	// AC damper (DAMPER_GAIN, DAMPER_MIN_LEVEL): 1 parked, fading to the min level by 10 km/h; none at speed.
 	ffb_damper_ = Clamp(ffb.damper_gain, 0.0, 1.0) * Lerp(Clamp(ffb.damper_min_level, 0.0, 1.0), 1.0, Clamp(1.0 - speed * 3.6 / 10.0, 0.0, 1.0));
-	ffb_spring_ = Lerp(0.12, 0.0, Clamp(speed / 5.0, 0.0, 1.0));   // AC: almost none parked
+	ffb_spring_ = 0.0;   // AC has no spring effect (InputDevice::initFF: constant force + damper only)
 }
 
 }  // namespace drift
