@@ -160,6 +160,41 @@ void ADriftCarPawn::StartLocal()
 		float Pct = 100.f;
 		GConfig->GetFloat(TEXT("DriftWheel"), TEXT("FfbStrengthPct"), Pct, GGameIni);
 		Vehicle->ffb_torque_ref = Vehicle->Spec().ffb_torque_ref * 100.0 / FMath::Clamp(Pct, 30.f, 250.f);
+		// AC / ACC force feedback settings ([DriftWheel], same names as AC controls.ini / ACC Controls):
+		// defaults live in Vehicle::FfbConfig; Game.ini overrides them, and AC's LUT post-process is loaded once.
+		{
+			const TCHAR* S = TEXT("DriftWheel");
+			auto Get = [&](const TCHAR* Key, double& D) {
+				float F = static_cast<float>(D);
+				GConfig->GetFloat(S, Key, F, GGameIni);
+				D = F;
+			};
+			Get(TEXT("FfbGain"), Vehicle->ffb.gain);
+			Get(TEXT("FfbMinForce"), Vehicle->ffb.min_force);
+			Get(TEXT("FfbDynamicDamping"), Vehicle->ffb.dynamic_damping);
+			Get(TEXT("FfbRoad"), Vehicle->ffb.road_effects);
+			Get(TEXT("FfbKerb"), Vehicle->ffb.kerb_effects);
+			Get(TEXT("FfbSlip"), Vehicle->ffb.slip_effects);
+			Get(TEXT("FfbAbs"), Vehicle->ffb.abs_effects);
+			Get(TEXT("FfbFilter"), Vehicle->ffb.filter);
+			Get(TEXT("FfbGamma"), Vehicle->ffb.gamma);
+			Get(TEXT("FfbLowSpeedKmh"), Vehicle->ffb.low_speed_kmh);
+			Get(TEXT("FfbLowSpeedMin"), Vehicle->ffb.low_speed_min);
+			Get(TEXT("FfbDamperGain"), Vehicle->ffb.damper_gain);
+			Get(TEXT("FfbDamperMinLevel"), Vehicle->ffb.damper_min_level);
+			FString LutPath;
+			GConfig->GetString(S, TEXT("FfbPostLut"), LutPath, GGameIni);
+			bool bLut = false;
+			if (!LutPath.IsEmpty())
+			{
+				bLut = Vehicle->LoadFfbLut(TCHAR_TO_UTF8(*LutPath));
+			}
+			UE_LOG(LogDrift, Log, TEXT("FFB settings: gain %.2f min force %.2f dynamic damping %.2f road %.2f kerb %.2f slip %.2f filter %.2f, curve %s"),
+				Vehicle->ffb.gain, Vehicle->ffb.min_force, Vehicle->ffb.dynamic_damping, Vehicle->ffb.road_effects, Vehicle->ffb.kerb_effects,
+				Vehicle->ffb.slip_effects, Vehicle->ffb.filter,
+				bLut ? *FString::Printf(TEXT("LUT %s (%d points)"), *LutPath, static_cast<int32>(Vehicle->FfbLutSize()))
+				     : *FString::Printf(TEXT("gamma %.2f%s"), Vehicle->ffb.gamma, LutPath.IsEmpty() ? TEXT("") : TEXT(" (LUT file missing)")));
+		}
 	}
 	{
 		// The track's racing line (if exported): spawn on it, facing along it. No file = the PlayerStart as before.
@@ -743,10 +778,12 @@ void ADriftCarPawn::Tick(float DeltaSeconds)
 	SendNetState();
 	if (Wheel)
 	{
-		Vehicle->ffb_fx.road = Wheel->Map.FfbRoad * FfbFxScale;
-		Vehicle->ffb_fx.kerb = Wheel->Map.FfbKerb * FfbFxScale;
-		Vehicle->ffb_fx.slip = Wheel->Map.FfbSlip * FfbFxScale;
-		Vehicle->ffb_fx.gyro = Wheel->Map.FfbGyro;
+		Vehicle->ffb.gain = Wheel->Map.FfbGain;
+		Vehicle->ffb.road_effects = Wheel->Map.FfbRoad * FfbFxScale;
+		Vehicle->ffb.kerb_effects = Wheel->Map.FfbKerb * FfbFxScale;
+		Vehicle->ffb.slip_effects = Wheel->Map.FfbSlip * FfbFxScale;
+		Vehicle->ffb.abs_effects = Wheel->Map.FfbAbs;
+		Vehicle->ffb.dynamic_damping = Wheel->Map.FfbDynamicDamping;
 		FDriftVib Vibs[drift::Vehicle::kVibCount];
 		for (int32 I = 0; I < drift::Vehicle::kVibCount; ++I)
 		{

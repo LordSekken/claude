@@ -1,6 +1,8 @@
 #include "drift/Vehicle.h"
 
 #include <cmath>
+#include <cstdio>
+#include <utility>
 
 namespace drift {
 
@@ -132,7 +134,7 @@ void Vehicle::Reset(const Vec3& origin, const Mat3& rot) {
 		wh.tyre_deflect = wh.tyre_deflect0;
 		wh.contact = false;
 	}
-	ffb_torque_lp_ = ffb_bump_kick_ = 0.0;
+	ffb_torque_lp_ = 0.0;
 	ffb_lp_init_ = false;
 	gear_ = select_gear_ = 1;
 	input_omega_ = engage_time_ = 0.0;
@@ -861,118 +863,194 @@ void Vehicle::ApplyExternal(const ExternalState& s, double dt) {
 	const Vec3 v_flat = vel_ - up * vel_.Dot(up);
 	drift_angle_ = v_flat.Length() > 2.0 ? Rad2Deg(std::atan2(v_flat.Dot(right), v_flat.Dot(fwd))) : 0.0;
 
-	// Force feedback: AC's measured curve on the external model's front slip and load (rack_force_ref
-	// <= 0, the default), or the external model's own steering-rack load.
+	// Force feedback: the same AC/ACC chain as ComputeFfb (filter, dynamic damping, gain, curve,
+	// min-force floor, low-speed gain). rack_force_ref <= 0 and steer_torque_ref <= 0 selects our own
+	// kingpin torque (ComputeFfb).
 	if (s.rack_force_ref <= 0.0 && s.steer_torque_ref <= 0.0) {
 		ComputeFfb(dt);
 		return;
 	}
 	ffb_time_ += dt;
 	const double speed = Speed();
-	double f = 0.0;
+	FfbCommon(dt);
+	double x = 0.0;
 	if (s.steer_torque_ref > 0.0) {
-		// Physical steering torque (tyre forces about the kingpins) mapped onto the wheel: (T / ref)^exp,
-		// soft-limited so a big load still reads as "more" instead of a flat clip. Split into the slow
-		// steering part (soft-limited) and the fast bump part (linear, filtered impulse), as in ComputeFfb.
-		if (!ffb_lp_init_) {
-			ffb_torque_lp_ = s.steer_torque;
-			ffb_lp_init_ = true;
-		}
-		ffb_torque_lp_ += (s.steer_torque - ffb_torque_lp_) * Clamp(dt / 0.01, 0.0, 1.0);
-		const double fast = s.steer_torque - ffb_torque_lp_;
-		ffb_bump_kick_ += (fast - ffb_bump_kick_) * Clamp(dt / 0.02, 0.0, 1.0);
-		const double ax = std::pow(std::fabs(ffb_torque_lp_) / s.steer_torque_ref, s.steer_torque_exp > 0.1 ? s.steer_torque_exp : 1.0);
-		const double x = ffb_torque_lp_ < 0.0 ? -ax : ax;
-		f = x / std::sqrt(std::sqrt(1.0 + x * x * x * x));
-		f += Clamp(ffb_bump_kick_ / s.steer_torque_ref, -0.6, 0.6);
+		// Physical column torque from the external model: filter + dynamic damping, then the shared chain.
+		const double col = FfbFilter(s.steer_torque, dt) + FfbGyroTorque();
+		const double ax = std::pow(std::fabs(col) / s.steer_torque_ref, s.steer_torque_exp > 0.1 ? s.steer_torque_exp : 1.0);
+		x = col < 0.0 ? -ax : ax;
 	} else {
-		f = s.rack_force / s.rack_force_ref;
+		x = s.rack_force / s.rack_force_ref;
 	}
-	f += FfbCommon(dt, s.steer_torque_ref > 0.0 ? s.steer_torque_ref : 84.0);
-
-	// The old separate load-difference cue is gone: the physical steering torque above already carries the
-	// load change through the kingpin geometry, so counting it again would double the kick.
-	f *= ffb_fade_;
+	double f = FfbShape(x, speed * 3.6);
 	if (ffb_jolt_t_ > 0.0) {
 		ffb_jolt_t_ -= dt;
 		f += ffb_jolt_;
 	}
 	ffb_force_ = Clamp(f, -1.0, 1.0);
-	// AC (owner's DAMPER_GAIN 1, DAMPER_MIN_LEVEL 0): the wheel damper fades out by 10 km/h. None at
-	// speed: a damper slowed the rim winding into countersteer (owner reached ~half of AC's countersteer).
-	ffb_damper_ = Lerp(0.45, 0.0, Clamp(speed / (10.0 / 3.6), 0.0, 1.0));
+	ffb_damper_ = Clamp(ffb.damper_gain, 0.0, 1.0) * Lerp(Clamp(ffb.damper_min_level, 0.0, 1.0), 1.0, Clamp(1.0 - speed * 3.6 / 10.0, 0.0, 1.0));
 	ffb_spring_ = Lerp(0.12, 0.0, Clamp(speed / 5.0, 0.0, 1.0));
 }
 
-double Vehicle::FfbCommon(double dt, double torque_ref) {
-	const double speed = Speed();
-	// ACC (DICarControl::sendFF): the whole force fades in from 1 to 6 km/h - below that the tyres'
-	// creep (camber, rolling back) would shove a parked wheel.
-	ffb_fade_ = Clamp((speed * 3.6 - 1.0) * 0.2, 0.0, 1.0);
+double Vehicle::FfbFilter(double col, double dt) {
+	// AC FILTER_FF (owner 0.04): 1-pole on the column torque at AC's 333 Hz physics rate.
+	// new = (1 - f) * col + f * previous; f = 0 lets the torque straight through.
+	if (!ffb_lp_init_) {
+		ffb_torque_lp_ = col;
+		ffb_lp_init_ = true;
+		return col;
+	}
+	const double f = Clamp(ffb.filter, 0.0, 0.9);
+	if (f <= 0.0) {
+		ffb_torque_lp_ = col;
+		return col;
+	}
+	const double keep = std::pow(f, dt * 333.0);
+	ffb_torque_lp_ = keep * ffb_torque_lp_ + (1.0 - keep) * col;
+	return ffb_torque_lp_;
+}
 
-	// Vertical acceleration for the road buzz, smoothed over 20 ms (frame-to-frame velocity noise).
-	double steer = 0.0, omega_sum = 0.0, inertia = 0.0;
+double Vehicle::FfbGyroTorque() const {
+	// ACC dynamic damping / AC gyro: gyroscopic torque of the spinning front wheels opposing the
+	// steering rate. AC/ACC form: steering rate x (|wFL| + |wFR|) x I_wheel x gain. The constant is scaled
+	// to the rim's full-force torque so dynamic damping 0..1 reads like ACC's slider.
+	if (ffb.dynamic_damping <= 0.0) return 0.0;
+	double inertia = 0.0, omega = 0.0;
+	int n = 0;
+	for (const WheelState& wh : wheels_) {
+		if (!wh.front) continue;
+		inertia += wh.inertia;
+		omega += std::fabs(wh.omega);
+		++n;
+	}
+	if (n == 0) return 0.0;
+	inertia /= n;
+	constexpr double kDynamicDampingNm = 0.30;   // N m per (dynamic_damping x I x |w| x steer rate)
+	return -ffb.dynamic_damping * kDynamicDampingNm * inertia * omega * ffb_steer_rate_;
+}
+
+double Vehicle::FfbPost(double x) const {
+	// AC ff_post_process: LUT (|x| -> value, sign kept) or gamma |x|^gamma.
+	const double a = std::fabs(x);
+	double y = a;
+	if (ffb_lut_.size() >= 2) {
+		if (a <= ffb_lut_.front().first) {
+			y = ffb_lut_.front().second;
+		} else if (a >= ffb_lut_.back().first) {
+			y = ffb_lut_.back().second;
+		} else {
+			for (size_t i = 1; i < ffb_lut_.size(); ++i) {
+				if (a <= ffb_lut_[i].first) {
+					const std::pair<double, double>& p = ffb_lut_[i - 1];
+					const std::pair<double, double>& q = ffb_lut_[i];
+					const double dx = q.first - p.first;
+					y = dx > 1e-12 ? p.second + (q.second - p.second) * (a - p.first) / dx : q.second;
+					break;
+				}
+			}
+		}
+	} else if (ffb.gamma > 0.01 && std::fabs(ffb.gamma - 1.0) > 1e-9) {
+		y = std::pow(a, ffb.gamma);
+	}
+	return x < 0.0 ? -y : y;
+}
+
+double Vehicle::FfbShape(double x, double speed_kmh) const {
+	// AC/ACC order: gain, post-process curve (LUT or gamma), minimum-force floor (ramped in over
+	// 1 -> 6 km/h), AC low-speed gain below 3 km/h, then the ACC whole-force fade.
+	x *= Clamp(ffb.gain, 0.0, 2.0);
+	x = FfbPost(x);
+	const double m = Clamp(ffb.min_force, 0.0, 0.5) * ffb_fade_;
+	if (std::fabs(x) < m) x = x < 0.0 ? -m : (x > 0.0 ? m : 0.0);
+	if (ffb.low_speed_kmh > 1e-6 && speed_kmh < ffb.low_speed_kmh) {
+		x *= Lerp(Clamp(ffb.low_speed_min, 0.0, 1.0), 1.0, Clamp(speed_kmh / ffb.low_speed_kmh, 0.0, 1.0));
+	}
+	return x * ffb_fade_;
+}
+
+bool Vehicle::LoadFfbLut(const char* path) {
+	ffb_lut_.clear();
+	if (!path || !path[0]) return false;
+	std::FILE* fp = std::fopen(path, "r");
+	if (!fp) return false;
+	char line[256];
+	while (std::fgets(line, sizeof(line), fp)) {
+		const char* p = line;
+		while (*p == ' ' || *p == '\t') ++p;
+		if (*p == '#' || *p == ';' || *p == '\0' || *p == '\r' || *p == '\n') continue;
+		double xin = 0.0, xout = 0.0;
+		if (std::sscanf(p, "%lf|%lf", &xin, &xout) != 2 && std::sscanf(p, "%lf %lf", &xin, &xout) != 2) continue;
+		if (!(xin >= 0.0 && xin <= 1.0) || !(xout >= 0.0 && xout <= 1.0)) continue;
+		if (!ffb_lut_.empty() && xin <= ffb_lut_.back().first) continue;
+		ffb_lut_.emplace_back(xin, xout);
+	}
+	std::fclose(fp);
+	if (ffb_lut_.size() < 2) {
+		ffb_lut_.clear();
+		return false;
+	}
+	return true;
+}
+
+void Vehicle::FfbCommon(double dt) {
+	const double speed = Speed();
+	const double kmh = speed * 3.6;
+	// ACC (sendFF): the whole force fades in from 1 to 6 km/h - below that the tyres' creep (camber,
+	// rolling back) would shove a parked wheel.
+	ffb_fade_ = Clamp((kmh - 1.0) * 0.2, 0.0, 1.0);
+
+	// Vertical acceleration (body heave) for the AC road buzz, smoothed over 20 ms.
 	int fronts = 0;
+	double steer = 0.0;
 	for (const WheelState& wh : wheels_) {
 		if (!wh.front) continue;
 		steer += wh.steer;
-		omega_sum += std::fabs(wh.omega);
-		inertia += wh.inertia;
 		++fronts;
 	}
-	if (fronts > 0) {
-		steer /= fronts;
-		inertia /= fronts;
-	}
+	if (fronts > 0) steer /= fronts;
 	const bool have = ffb_have_prev_ && dt > 1e-6;
 	const double vert_g = have ? (vel_ - ffb_prev_vel_).Dot(Up()) / dt / kGravity : 0.0;
 	ffb_vert_g_ += (vert_g - ffb_vert_g_) * Clamp(dt / 0.02, 0.0, 1.0);
 	// Steering moves once per frame but this runs every substep: smooth the rate over 20 ms too.
 	const double raw_rate = have ? (steer - ffb_prev_steer_) / dt : 0.0;
 	ffb_steer_rate_ += (raw_rate - ffb_steer_rate_) * Clamp(dt / 0.02, 0.0, 1.0);
-	const double steer_rate = ffb_steer_rate_;
 	ffb_prev_vel_ = vel_;
 	ffb_prev_steer_ = steer;
 	ffb_have_prev_ = true;
-	// AC Car::getSteerFF "gyro": resists steering speed in proportion to front wheel spin
-	// (I * |w_FL + w_FR| * steer rate, N m), here scaled to the wheel's full-force torque.
-	const double gyro = -ffb_fx.gyro * inertia * omega_sum * steer_rate / (torque_ref > 1.0 ? torque_ref : 84.0);
 
-	// Vibrations as AC builds them (Car::pollControls), all faded in over the first 1 m/s.
+	// Vibrations as AC builds them (Car::pollControls), faded in over the first 1 m/s. The helper adds
+	// them to the force and scales both by the gain, so amps here are in full-force units.
 	const double on = Clamp(speed, 0.0, 1.0);
-	double kerb = 0.0, rough = 0.0, fronts_loaded = fronts > 0 ? 1.0 : 0.0, slip = 0.0;
+	const double fx = Clamp(ffb.gain, 0.0, 2.0);
+	double kerb = 0.0, fronts_loaded = fronts > 0 ? 1.0 : 0.0, slip = 0.0;
 	for (const WheelState& wh : wheels_) {
 		if (wh.front && wh.fz < 1.0) fronts_loaded = 0.0;
 		if (!wh.contact) continue;
-		// Blended footprint inputs: kerb rumble and road buzz follow the share of the footprint on
-		// kerb and the contact roughness (m of texture), not a per-surface flag at the wheel centre.
+		// Blended footprint inputs: the kerb share of the footprint, not a per-surface flag at the centre.
 		kerb = std::fmax(kerb, wh.contact_sample.kerb);
-		if (wh.front) rough = std::fmax(rough, wh.contact_sample.roughness);
 		// Normalised slip (1 = at the tyre's peak), any wheel.
 		const TireParams& tp = wh.tire.Params();
 		const double nd = std::hypot(wh.slip_angle / tp.peak_slip_angle, wh.slip_ratio / tp.peak_slip_ratio);
 		slip = std::fmax(slip, 0.75 * nd);
 	}
 	if (slip <= 1.0) slip *= slip;
-	// Kerb: sawtooth over distance (AC: the surface's VIBRATION_LENGTH; stripes ~0.6 m), scaled by the
-	// footprint's kerb share while both fronts carry load.
+	// Kerb (AC curbs): sawtooth over distance, stripes ~0.6 m (surface VIBRATION_LENGTH), any wheel.
 	FfbVib& vk = ffb_vib_[kVibKerb];
 	vk.wave = FfbWave::Saw;
-	vk.amp = kerb > 0.0 && fronts_loaded > 0.0 ? ffb_fx.kerb * 0.6 * kerb * on : 0.0;
+	vk.amp = kerb > 0.0 && fronts_loaded > 0.0 ? ffb.kerb_effects * 0.6 * kerb * on * fx : 0.0;
 	vk.hz = Clamp(speed / 0.6, 1.0, 200.0);
-	// Road buzz: AC's "road" = sin(30 rad per metre travelled), amplitude from the footprint's contact
-	// roughness. The physical bumps already reach the column through the kingpin torque (ComputeFfb),
-	// so the haptic channel uses the contact roughness directly instead of counting vertical g again.
+	// Road (AC gforce / ACC road effects): sin(30 rad per metre travelled) x |body vertical g|. That
+	// is the real road detail (coarse asphalt, paving, seams) coming up through the suspension.
 	FfbVib& vr = ffb_vib_[kVibRoad];
 	vr.wave = FfbWave::Sine;
-	const double rough_amp = Clamp(rough / 0.004, 0.0, 1.0);
-	vr.amp = ffb_fx.road * 0.5 * rough_amp * Clamp(speed / 15.0, 0.0, 1.0) * on;
+	vr.amp = ffb.road_effects * Clamp(std::fabs(ffb_vert_g_), 0.0, 1.0) * on * fx;
 	vr.hz = Clamp(speed * 30.0 / kTau, 1.0, 200.0);
-	// Tyre slip: 0.4 x (0.75 x normalised slip)^2 (linear past 1), 120 rad/s = 19 Hz.
+	// Tyre slip (AC slips): 0.4 x (0.75 x normalised slip)^2 (linear past 1), 120 rad/s = 19 Hz.
 	FfbVib& vs = ffb_vib_[kVibSlip];
 	vs.wave = FfbWave::Sine;
-	vs.amp = ffb_fx.slip * Clamp(0.4 * slip, 0.0, 1.0) * on;
+	vs.amp = ffb.slip_effects * Clamp(0.4 * slip, 0.0, 1.0) * on * fx;
 	vs.hz = 120.0 / kTau;
+	// ABS (AC: 100 Hz square while ABS acts): DriftCore has no ABS, so the slot stays silent.
 	ffb_vib_amp_ = 0.0;
 	ffb_vib_hz_ = 0.0;
 	for (const FfbVib& v : ffb_vib_) {
@@ -981,7 +1059,6 @@ double Vehicle::FfbCommon(double dt, double torque_ref) {
 			ffb_vib_hz_ = v.hz;
 		}
 	}
-	return gyro;
 }
 
 void Vehicle::UpdateDrivetrain(double dt) {
@@ -1112,8 +1189,9 @@ double FfbCurve(double slip_deg) {
 
 void Vehicle::ComputeFfb(double dt) {
 	ffb_time_ += dt;
-	double rumble = 0.0, slip_sum = 0.0, fz_sum = 0.0;
 	const double speed = Speed();
+	FfbCommon(dt);
+	double rumble = 0.0, slip_sum = 0.0, fz_sum = 0.0;
 	for (const WheelState& wh : wheels_) {
 		if (!wh.front || !wh.contact) continue;
 		// Load-weighted front slip angle; + = travel to the right of the wheel,
@@ -1128,10 +1206,13 @@ void Vehicle::ComputeFfb(double dt) {
 		}
 	}
 	const double static_front = spec_.mass * kGravity * (1.0 - spec_.com_from_front / spec_.wheelbase);
-	double f = 0.0;
+	double x = 0.0;
 	if (kin_f_.Valid() && steer_ratio_ > 0.0) {
-		// Steering torque: each front tyre's force (applied a pneumatic trail behind the contact patch) about
-		// its kingpin axis, through the steering ratio to the column; + = turns the rim right.
+		// Column torque: each front tyre's force (applied a pneumatic trail behind the contact patch) about
+		// its kingpin axis, through the steering ratio to the column; + = turns the rim right. This is
+		// AC/ACC's steering-rack torque: the front tyres' aligning torque is the whole main signal. As the
+		// fronts near the limit the pneumatic trail collapses and the rim goes light (understeer); the
+		// rubber line and marbles from the surface model change it through the same grip/force path.
 		double tau = 0.0;
 		const Vec3 o = Origin();
 		for (const WheelState& wh : wheels_) {
@@ -1143,42 +1224,32 @@ void Vehicle::ComputeFfb(double dt) {
 			const Vec3 at = wh.point - wh.dir_f * wh.tire.PneumaticTrail(wh.slip_ratio, wh.slip_angle);
 			tau += (at - kp).Cross(force).Dot(axis);
 		}
-		steer_torque_ = -tau * steer_ratio_ - ffb_rim_damp * (steer_ratio_ > 0.0 ? ffb_steer_rate_ / steer_ratio_ : 0.0);
-		// Physical torque reaches the rim in two parts. The slow steering part uses AC's curve (soft-limited);
-		// the fast part (a seam, kerb edge, coarse asphalt: one short signed pulse per substep) is captured
-		// as a filtered impulse and added linearly, so a single bump gives one kick at its true strength.
-		if (!ffb_lp_init_) {
-			ffb_torque_lp_ = steer_torque_;
-			ffb_lp_init_ = true;
-		}
-		ffb_torque_lp_ += (steer_torque_ - ffb_torque_lp_) * Clamp(dt / 0.01, 0.0, 1.0);
-		const double fast = steer_torque_ - ffb_torque_lp_;
-		ffb_bump_kick_ += (fast - ffb_bump_kick_) * Clamp(dt / 0.02, 0.0, 1.0);
-		// Fitted on the owner's AC recordings (BDC Miata and RX-7, Brooklyn; ac_replay ffb): AC's final_ff ~
-		// column torque / 95 N m, linear, at every wheel position (corr 0.91-0.93).
-		const double ax = std::pow(std::fabs(ffb_torque_lp_) / ffb_torque_ref, ffb_torque_exp);
-		const double x = ffb_torque_lp_ < 0.0 ? -ax : ax;
-		f = x / std::sqrt(std::sqrt(1.0 + x * x * x * x));
-		f += Clamp(ffb_bump_kick_ / ffb_torque_ref, -0.6, 0.6);
-		// Optional steering-angle shaping, off by default: 0.3x at centre, 1.0x from 0.4 of lock. It was fitted to
-		// signed band averages, where left and right drifts cancel; sample by sample AC has no such drop.
-		if (ffb_steer_shape) f *= Clamp(0.25 + 1.85 * std::fabs(in.steer), 0.3, 1.0);
+		steer_torque_ = -tau * steer_ratio_;   // pure kingpin torque (FFB chain below adds damping)
+		// AC FILTER_FF on the column torque, then the gyroscopic damping torque (AC gyro / ACC dynamic damping).
+		const double col = FfbFilter(steer_torque_, dt) + FfbGyroTorque();
+		// AC/ACC: force is linear in the column torque; ffb_torque_ref (per car, AC's 1.4 x FF_MULT folded
+		// in) is the torque for full scale. ffb_torque_exp = 1; > 1 is kept only for old car files.
+		const double ax = std::pow(std::fabs(col) / (ffb_torque_ref > 1.0 ? ffb_torque_ref : 95.0), ffb_torque_exp > 0.1 ? ffb_torque_exp : 1.0);
+		x = col < 0.0 ? -ax : ax;
+		// Optional steering-angle shaping, off by default: AC's force has no such drop.
+		if (ffb_steer_shape) x *= Clamp(0.25 + 1.85 * std::fabs(in.steer), 0.3, 1.0);
 	} else if (fz_sum > 1.0) {
-		// Heavier front (braking, bumps) = heavier rack, lighter when it unloads.
+		// No suspension geometry (analysis cars): AC's measured force vs front slip, scaled to N m so the
+		// same gain / curve / floor chain applies.
 		const double load = Clamp(fz_sum / (static_front > 1000.0 ? static_front : 1000.0), 0.3, 1.6);
-		f = FfbCurve(Rad2Deg(slip_sum / fz_sum)) * load;
+		const double col = FfbFilter(FfbCurve(Rad2Deg(slip_sum / fz_sum)) * load * ffb_torque_ref, dt) + FfbGyroTorque();
+		const double ax = std::pow(std::fabs(col) / (ffb_torque_ref > 1.0 ? ffb_torque_ref : 95.0), ffb_torque_exp > 0.1 ? ffb_torque_exp : 1.0);
+		x = col < 0.0 ? -ax : ax;
 	}
-	f += FfbCommon(dt, 84.0);
-	// Below walking pace the tyres' slip comes from creep (camber, rolling back), not steering, and would
-	// shove the wheel to one side: FfbCommon's fade takes it out and a light static spring (tyre scrub)
-	// centres it instead.
-	f *= ffb_fade_;
+	// Shared AC/ACC chain: gain -> post-process curve -> min-force floor -> low-speed gain -> fade.
+	double f = FfbShape(x, speed * 3.6) + rumble;
 	if (ffb_jolt_t_ > 0.0) {
 		ffb_jolt_t_ -= dt;
 		f += ffb_jolt_;
 	}
-	ffb_force_ = Clamp(f + rumble, -1.0, 1.0);
-	ffb_damper_ = Lerp(0.45, 0.0, Clamp(speed / (10.0 / 3.6), 0.0, 1.0));   // AC: fades out by 10 km/h; none at speed (owner)
+	ffb_force_ = Clamp(f, -1.0, 1.0);
+	// AC damper (DAMPER_GAIN, DAMPER_MIN_LEVEL): 1 parked, fading to the min level by 10 km/h; none at speed.
+	ffb_damper_ = Clamp(ffb.damper_gain, 0.0, 1.0) * Lerp(Clamp(ffb.damper_min_level, 0.0, 1.0), 1.0, Clamp(1.0 - speed * 3.6 / 10.0, 0.0, 1.0));
 	ffb_spring_ = Lerp(0.12, 0.0, Clamp(speed / 5.0, 0.0, 1.0));   // AC: almost none parked
 }
 

@@ -299,11 +299,30 @@ public:
 	// Low-speed fade-in of the whole force, 0..1 (ACC: 1 -> 6 km/h); the wheel driver scales its
 	// minimum-force lift by it too so a parked wheel doesn't buzz.
 	double FfbFade() const { return ffb_fade_; }
-	// Effect gains (like AC's road / kerb / slip FFB settings), 0..1+. gyro: AC-style steering-speed
-	// resistance growing with front wheel spin (off by default, as in the owner's AC: ENABLE_GYRO=0).
-	struct FfbEffects {
-		double road = 0.5, kerb = 0.3, slip = 0.15, gyro = 0.0;
-	} ffb_fx;
+	// Force feedback settings, same names and ranges as AC (controls.ini, ff_post_process.ini,
+	// assetto_corsa.ini) and ACC (Controls menu: Gain, Minimum force, Dynamic damping, Road effects,
+	// Frequency / Steer lock). The force comes from the front tyres' torque about the kingpins; these
+	// settings shape it the way AC and ACC do (see Vehicle.cpp, ComputeFfb).
+	struct FfbConfig {
+		double gain = 0.90;             // AC FF_GAIN / ACC forceFeedbackGain, 0..1 (1 = 100 %), before the curve
+		double min_force = 0.13;        // AC MIN_FF / ACC minimumForceFeedback, 0..0.3: floor for small forces
+		double dynamic_damping = 0.52;  // ACC dynamicDamping / AC gyro: gyroscopic weight, grows with speed, 0..1
+		double road_effects = 0.50;     // AC road / ACC roadEffects, 0..1: road buzz from body heave
+		double kerb_effects = 0.20;     // AC kerb, 0..1: sawtooth rumble on kerbs (any wheel)
+		double slip_effects = 0.09;     // AC slip, 0..1: 19 Hz buzz when tyres slide
+		double abs_effects = 0.00;      // AC ABS, 0..1: 100 Hz square while ABS acts (DriftCore has no ABS)
+		double filter = 0.04;           // AC FILTER_FF, 0..0.9: 1-pole smoothing of the column torque at 333 Hz
+		double gamma = 1.0;             // AC GAMMA post-process, |x|^gamma (used when no LUT is loaded)
+		double low_speed_kmh = 3.0;     // AC LOW_SPEED_FF SPEED_KMH
+		double low_speed_min = 0.24;    // AC LOW_SPEED_FF MIN_VALUE
+		double damper_gain = 1.0;       // AC DAMPER_GAIN
+		double damper_min_level = 0.0;  // AC DAMPER_MIN_LEVEL
+	} ffb;
+	// AC ff_post_process.ini LUT: file of "in|out" lines (0..1 -> 0..1), applied like AC's LUT curve.
+	// Empty or fewer than 2 valid lines = gamma above. Returns false and keeps no table if unreadable.
+	bool LoadFfbLut(const char* path);
+	void ClearFfbLut() { ffb_lut_.clear(); }
+	size_t FfbLutSize() const { return ffb_lut_.size(); }
 
 	// --- External physics (e.g. Project Chrono through DriftChrono) ---------
 	// The host runs ControlStep for the driver aids (steering assist, auto
@@ -360,8 +379,14 @@ private:
 	void Integrate(double dt, const Vec3& force, const Vec3& torque);
 	void ResolveContacts(World& world);
 	void ComputeFfb(double dt);
-	// Shared by both FFB paths: low-speed fade, gyro, vibrations. Returns the gyro force (-1..1 units).
-	double FfbCommon(double dt, double torque_ref);
+	// Shared by both FFB paths: low-speed fade, body heave and steering rate, vibrations (AC shapes).
+	void FfbCommon(double dt);
+	// AC/ACC force chain pieces: post-process (LUT or gamma), then gain, min-force floor, low-speed gain.
+	double FfbPost(double x) const;
+	double FfbShape(double x, double speed_kmh) const;
+	// ACC dynamic damping / AC gyro: column torque (N m) opposing the steering rate, grows with wheel spin.
+	double FfbGyroTorque() const;
+	double FfbFilter(double col, double dt);
 	double Ratio() const;
 	double GearRatio(int gear) const;
 	void UpdateSelector(double dt);
@@ -416,9 +441,9 @@ private:
 	double ffb_prev_steer_ = 0.0, ffb_steer_rate_ = 0.0, ffb_vert_g_ = 0.0;
 	bool ffb_have_prev_ = false;
 	double ffb_fz_lp_[2] = {0.0, 0.0};
-	double ffb_torque_lp_ = 0.0;      // slow (steering) part of the physical column torque, N m
-	double ffb_bump_kick_ = 0.0;      // filtered fast part of the column torque (bumps, seams, kerbs), N m
+	double ffb_torque_lp_ = 0.0;      // AC FILTER_FF 1-pole state of the column torque, N m
 	bool ffb_lp_init_ = false;
+	std::vector<std::pair<double, double>> ffb_lut_;   // AC LUT post-process table
 	double ffb_jolt_ = 0.0, ffb_jolt_t_ = 0.0, ffb_time_ = 0.0;
 	unsigned rng_ = 12345u;
 	std::vector<BodyContact> contacts_;

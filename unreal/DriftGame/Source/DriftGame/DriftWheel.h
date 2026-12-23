@@ -17,17 +17,19 @@ struct FDriftWheelMapping
 	int32 ShiftUp = 4, ShiftDown = 5, Handbrake = 0, Camera = 3, Reset = 2;
 	int32 ResetToSpawn = 1;        // G920 B
 	int32 FfbUp = 9, FfbDown = 8;  // wheel force +/- 10 % (G920 RSB / LSB)
-	// G920 gear friction: below ~10 % force the rim doesn't move (measured with ffb_helper --bench).
-	// Small forces are lifted by this much so they still reach your hands (like irFFB's min force).
-	float FfbMinForce = 0.08f;
+	// Force feedback, same names and ranges as AC (controls.ini / ff_post_process.ini) and ACC (Controls
+	// menu). DriftCore applies the chain (Vehicle::FfbConfig); these are the [DriftWheel] overrides.
+	float FfbGain = 0.90f;           // AC FF_GAIN / ACC forceFeedbackGain, 0..1
+	float FfbMinForce = 0.13f;       // AC MIN_FF / ACC minimumForceFeedback, 0..0.3 (floor for small forces)
+	float FfbDynamicDamping = 0.52f; // ACC dynamicDamping / AC gyro, 0..1
+	float FfbRoad = 0.50f, FfbKerb = 0.20f, FfbSlip = 0.09f, FfbAbs = 0.f;   // AC road / kerb / slip / ABS, 0..1
+	float FfbFilter = 0.04f;         // AC FILTER_FF, 0..0.9
+	float FfbGamma = 1.0f;           // AC GAMMA post-process (used when no LUT file is loaded)
+	FString FfbPostLut;              // AC ff_post_process LUT file (in|out lines); empty = gamma
+	// Old helper-side deadzone lift (0 = off: DriftCore applies the AC/ACC minimum-force floor itself).
+	float FfbDeadzone = 0.0f;
 	int32 FirstGearButton = 12;    // H-shifter: gears 1..6 on consecutive buttons (-1 = none)
 	int32 ReverseButton = 11;      // Driving Force Shifter on the Xbox G920: R comes first
-	float FfbGain = 1.f;
-	// Effects on top of the steering torque (like AC's road / kerb / slip settings, 0..1+).
-	float FfbRoad = 0.5f, FfbKerb = 0.3f, FfbSlip = 0.15f;
-	// AC-style "gyro": steering-speed resistance growing with front wheel spin (0 = off, as in the
-	// owner's AC: ENABLE_GYRO=0).
-	float FfbGyro = 0.f;
 	bool bFfbInvert = false;       // if the test pulls right first
 	bool bTrace = false;           // helper logs forces + wheel angle to %TEMP%\DriftLab_ffb.log
 

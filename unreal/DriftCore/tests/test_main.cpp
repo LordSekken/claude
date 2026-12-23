@@ -549,6 +549,8 @@ void TestFfbDriftSelfSteer() {
 	// Sliding with the wheel held straight, the rim pulls firmly toward countersteer.
 	FlatWorld w;
 	Vehicle v = Settled(TestCar(), w);
+	v.ffb.gain = 1.0;   // the AC curve is in final_ff units at 100 % gain (the owner's AC runs at 70 %)
+
 	v.in.throttle = 0.5;
 	v.in.direct_steer = true;
 	Run(3.0, v, w);
@@ -580,6 +582,9 @@ void TestFfbDriftSelfSteer() {
 void TestFfbAcrossSteeringRange() {
 	FlatWorld w;
 	Vehicle base = Settled(KinCar(), w);
+	// Read the pure torque path: no min-force floor and no gyro damping (tested separately).
+	base.ffb.min_force = 0.0;
+	base.ffb.dynamic_damping = 0.0;
 	base.in.throttle = 0.5;
 	base.in.auto_shift = true;
 	base.in.direct_steer = true;
@@ -593,8 +598,9 @@ void TestFfbAcrossSteeringRange() {
 			shaped.ffb_steer_shape = true;
 			Run(0.5, v, w);
 			Run(0.5, shaped, w);
-			const double x = v.SteerTorque() / v.ffb_torque_ref;
-			const double expected = x / std::sqrt(std::sqrt(1.0 + x * x * x * x));
+			// AC/ACC: force is linear in the column torque, times the gain, clipped at 100 %.
+			const double x = v.ffb.gain * v.SteerTorque() / v.ffb_torque_ref;
+			const double expected = Clamp(x, -1.0, 1.0);
 			force[side] = v.FfbForce();
 			CHECK(std::fabs(force[side] - expected) < 0.01, "steer %+.2f: force %.3f, column torque says %.3f", v.in.steer, force[side], expected);
 			const double scale = Clamp(0.25 + 1.85 * steer, 0.3, 1.0);
@@ -670,17 +676,21 @@ void TestFfbSlipBuzz() {
 	CHECK(std::fabs(v.FfbVibration(Vehicle::kVibSlip).hz - 19.1) < 0.1, "slip buzz %g Hz", v.FfbVibration(Vehicle::kVibSlip).hz);
 }
 
-void TestFfbGyroOffByDefault() {
-	// AC's gyro is off for the owner (ENABLE_GYRO=0): steering quickly at speed must not add resistance
-	// unless the gain is set; with it set the force opposes the steering motion.
+void TestFfbDynamicDamping() {
+	// ACC dynamic damping / AC gyro: steering quickly at speed meets gyroscopic resistance from the
+	// spinning front wheels; 0 = off. It grows with speed and opposes the steering motion.
 	FlatWorld w;
-	auto quick_turn = [&](double gain) {
-		Vehicle v = Settled(TestCar(), w);
-		v.ffb_fx.gyro = gain;
+	auto quick_turn = [&](double damping, double speed_run) {
+		Vehicle v = Settled(KinCar(), w);
+		v.ffb.dynamic_damping = damping;
+		v.ffb.min_force = 0.0;
+		v.ffb.road_effects = 0.0;
+		v.ffb.kerb_effects = 0.0;
+		v.ffb.slip_effects = 0.0;
 		v.in.direct_steer = true;
 		v.in.throttle = 0.5;
 		v.in.auto_shift = true;
-		Run(4.0, v, w);
+		Run(speed_run, v, w);
 		v.in.throttle = 0.3;
 		double sum = 0.0;
 		Run(0.15, v, w, [&](double t) {
@@ -689,8 +699,11 @@ void TestFfbGyroOffByDefault() {
 		});
 		return sum;
 	};
-	const double off = quick_turn(0.0), on = quick_turn(0.2);
-	CHECK(on < off - 0.05, "gyro resists steering right: off %g on %g", off, on);
+	const double off = quick_turn(0.0, 4.0), on = quick_turn(0.52, 4.0);
+	const double slow = quick_turn(0.52, 2.0);
+	std::printf("  dynamic damping: off %.3f, 0.52 at 4 s %.3f, at 2 s %.3f\n", off, on, slow);
+	CHECK(on < off - 0.05, "dynamic damping resists steering right: off %g on %g", off, on);
+	CHECK(on < slow - 0.01, "dynamic damping grows with speed: %g at 4 s vs %g at 2 s", on, slow);
 }
 
 void TestStallRestart() {
@@ -1219,6 +1232,7 @@ Vehicle Cruiser(const CarSpec& spec, World& w, double speed, int gear) {
 }
 
 void TestKerbKick() {
+	// (The min-force floor is turned off below so the peak is the physical kerb torque, not the floor.)
 	// Driving over a kerb strip: the footprint climbs the raised kerb profile, so the tyre load rises and
 	// the physical steering torque gives one signed kick (compared against the same run on flat asphalt).
 	ResetSurfaceModel();
@@ -1231,6 +1245,7 @@ void TestKerbKick() {
 	const double dt = 1.0 / 240.0;
 	auto run = [&](World& w, double* fz_peak, double* force_peak) {
 		Vehicle v = Cruiser(spec, w, 16.0, 3);
+		v.ffb.min_force = 0.0;
 		v.in.direct_steer = true;
 		v.in.steer = 0.04;
 		v.in.throttle = 0.25;
@@ -1268,6 +1283,7 @@ void TestSeamKick() {
 		SetAsphaltSeams(seams);
 		FlatWorld w;
 		Vehicle v = Cruiser(spec, w, 20.0, 4);
+		v.ffb.min_force = 0.0;   // deadzone floor off: the kick is the physical torque change, not the floor
 		v.in.direct_steer = true;
 		v.in.steer = 0.04;
 		v.in.throttle = 0.3;
@@ -1283,7 +1299,7 @@ void TestSeamKick() {
 				if (z < -14.5 && z > -19.0) {   // front wheels cross the joint at z = -16
 					if (std::fabs(d) > std::fabs(peak)) peak = d;
 				}
-				if (z > -12.0) away = std::fmax(away, std::fabs(d));
+				if (z < -3.0 && z > -12.0) away = std::fmax(away, std::fabs(d));   // settled cruise before the seam
 			}
 			prev = f;
 			have = true;
@@ -1297,7 +1313,8 @@ void TestSeamKick() {
 	std::printf("  seam: kick %.4f (repeat %.4f, no-seam %.4f), away %.4f\n", on1.first, on2.first, off.first, on1.second);
 	CHECK(std::fabs(on1.first - off.first) > 0.004, "seam gives a steering kick: %.4f vs %.4f", on1.first, off.first);
 	CHECK(std::fabs(on1.first - on2.first) < 1e-6, "seam kick repeats exactly: %.6f vs %.6f", on1.first, on2.first);
-	CHECK(std::fabs(off.first) < std::fabs(on1.first) * 0.5, "no seam, no kick: %.4f", off.first);
+	// Linear AC/ACC force: road texture gives a small frame-to-frame step; the seam must stand out of it.
+	CHECK(std::fabs(on1.first) > std::fabs(off.first) * 1.5, "seam kick stands out from road noise: %.4f vs %.4f", on1.first, off.first);
 }
 
 void TestRubberBuildsFromSliding() {
@@ -1522,6 +1539,108 @@ void TestCoarseAsphaltSpeed() {
 	ResetSurfaceModel();
 }
 
+void TestFfbAcAccSettings() {
+	// AC / ACC force chain in DriftCore: same setting names and ranges, defaults for the G920.
+	{
+		Vehicle v(TestCar());
+		CHECK(std::fabs(v.ffb.gain - 0.90) < 1e-9 && std::fabs(v.ffb.min_force - 0.13) < 1e-9, "defaults gain %.2f min force %.2f", v.ffb.gain, v.ffb.min_force);
+		CHECK(std::fabs(v.ffb.dynamic_damping - 0.52) < 1e-9 && std::fabs(v.ffb.filter - 0.04) < 1e-9, "defaults damping %.2f filter %.2f",
+		      v.ffb.dynamic_damping, v.ffb.filter);
+		CHECK(std::fabs(v.ffb.kerb_effects - 0.20) < 1e-9 && std::fabs(v.ffb.slip_effects - 0.09) < 1e-9, "defaults kerb %.2f slip %.2f",
+		      v.ffb.kerb_effects, v.ffb.slip_effects);
+		CHECK(std::fabs(v.ffb.low_speed_kmh - 3.0) < 1e-9 && std::fabs(v.ffb.low_speed_min - 0.24) < 1e-9 && v.ffb.gamma == 1.0 && v.ffb.abs_effects == 0.0,
+		      "defaults low speed %.0f km/h x%.2f, gamma %.1f", v.ffb.low_speed_kmh, v.ffb.low_speed_min, v.ffb.gamma);
+	}
+	FlatWorld w;
+	auto base = [](Vehicle& v) {
+		v.ffb.min_force = 0.0;
+		v.ffb.dynamic_damping = 0.0;
+		v.ffb.road_effects = 0.0;
+		v.ffb.kerb_effects = 0.0;
+		v.ffb.slip_effects = 0.0;
+	};
+	auto cruise = [&](const std::function<void(Vehicle&)>& setup) {
+		Vehicle v = Settled(KinCar(), w);
+		setup(v);
+		v.in.throttle = 0.5;
+		v.in.auto_shift = true;
+		v.in.direct_steer = true;
+		Run(4.0, v, w);
+		v.in.throttle = 0.3;
+		v.in.steer = 0.12;
+		Run(0.8, v, w);
+		return v;
+	};
+	// Gain scales the force only; the physics torque stays the same.
+	Vehicle va = cruise([&](Vehicle& v) { base(v); v.ffb.gain = 0.45; });
+	Vehicle vb = cruise([&](Vehicle& v) { base(v); v.ffb.gain = 0.90; });
+	const double ratio = std::fabs(va.FfbForce()) > 1e-6 ? vb.FfbForce() / va.FfbForce() : 0.0;
+	CHECK(std::fabs(ratio - 2.0) < 0.05, "gain doubles the force: %.3f vs %.3f (x%.2f)", vb.FfbForce(), va.FfbForce(), ratio);
+	CHECK(std::fabs(vb.SteerTorque() - va.SteerTorque()) < 0.05, "gain leaves physics alone: %.2f vs %.2f N m", vb.SteerTorque(), va.SteerTorque());
+	// Linear in the column torque (AC/ACC), hard clip at 100 %.
+	const double want_lin = vb.ffb.gain * vb.SteerTorque() / vb.ffb_torque_ref;
+	CHECK(std::fabs(vb.FfbForce() - Clamp(want_lin, -1.0, 1.0)) < 0.01, "force linear in column torque: %.3f vs %.3f", vb.FfbForce(), want_lin);
+	std::printf("  ffb: torque %.2f N m -> force %.3f (gain %.2f, ref %.0f N m)\n", vb.SteerTorque(), vb.FfbForce(), vb.ffb.gain, vb.ffb_torque_ref);
+	// Minimum-force floor (ACC min force / AC MIN_FF): a tiny torque still reaches the rim.
+	{
+		Vehicle v = Settled(KinCar(), w);
+		base(v);
+		v.ffb.gain = 0.90;
+		v.ffb.min_force = 0.13;
+		v.in.direct_steer = true;
+		v.in.throttle = 0.5;
+		v.in.auto_shift = true;
+		Run(4.0, v, w);
+		v.in.steer = 0.004;
+		Run(1.0, v, w);
+		CHECK(std::fabs(std::fabs(v.FfbForce()) - 0.13) < 0.005, "min-force floor: %.3f (want 0.13)", v.FfbForce());
+	}
+	// LUT post-process (AC ff_post_process.ini, g920.lut format): |x| -> value, sign kept.
+	{
+		const char* path = "drift_ffb_test.lut";
+		{
+			std::ofstream f(path);
+			f << "0|0\n1|0.5\n";
+		}
+		Vehicle probe = Settled(KinCar(), w);
+		CHECK(probe.LoadFfbLut(path) && probe.FfbLutSize() == 2, "LUT loads: %d points", static_cast<int>(probe.FfbLutSize()));
+		Vehicle lv = cruise([&](Vehicle& v) { base(v); v.LoadFfbLut(path); });
+		const double x = lv.ffb.gain * lv.SteerTorque() / lv.ffb_torque_ref;
+		CHECK(std::fabs(std::fabs(lv.FfbForce()) - std::fabs(0.5 * x)) < 0.005, "LUT halves the force: %.3f vs %.3f", lv.FfbForce(), 0.5 * x);
+		Vehicle bad = Settled(KinCar(), w);
+		CHECK(!bad.LoadFfbLut("no_such_ffb.lut") && bad.FfbLutSize() == 0, "missing LUT is rejected, gamma stays");
+		std::remove(path);
+	}
+	// Gamma post-process (ff_post_process TYPE=GAMMA): |x|^gamma, sign kept.
+	{
+		Vehicle gv = cruise([&](Vehicle& v) { base(v); v.ffb.gamma = 0.5; });
+		const double x = gv.ffb.gain * gv.SteerTorque() / gv.ffb_torque_ref;
+		const double want = (x < 0.0 ? -1.0 : 1.0) * std::sqrt(std::fabs(x));
+		CHECK(std::fabs(gv.FfbForce() - want) < 0.01, "gamma 0.5 gives square root: %.3f vs %.3f", gv.FfbForce(), want);
+	}
+	// FILTER_FF: a high filter makes the force lag a quick steering input.
+	{
+		auto quick = [&](double filter) {
+			Vehicle v = Settled(KinCar(), w);
+			base(v);
+			v.ffb.filter = filter;
+			v.in.direct_steer = true;
+			v.in.throttle = 0.5;
+			v.in.auto_shift = true;
+			Run(4.0, v, w);
+			double sum = 0.0;
+			Run(0.1, v, w, [&](double t) {
+				v.in.steer = 0.2 * t / 0.1;
+				sum += std::fabs(v.FfbForce());
+			});
+			return sum;
+		};
+		const double raw = quick(0.0), smoothed = quick(0.7);
+		std::printf("  filter: quick steer sum raw %.3f, filter 0.7 %.3f\n", raw, smoothed);
+		CHECK(smoothed < raw * 0.95, "filter slows the force response: %.3f vs %.3f", smoothed, raw);
+	}
+}
+
 void TestFfbCrestLightens() {
 	// Over a crest the tyres unload; the physical steering torque (kingpin moment) drops with the load, so
 	// the rim goes light instead of being held up by a separate load cue.
@@ -1530,6 +1649,8 @@ void TestFfbCrestLightens() {
 	CarSpec spec = KinCar();
 	HumpWorld w;
 	Vehicle v = Cruiser(spec, w, 20.0, 4);
+	// Min-force floor off: this checks the physical torque lightening, not the G920 deadzone lift.
+	v.ffb.min_force = 0.0;
 	v.in.direct_steer = true;
 	v.in.steer = 0.05;
 	v.in.throttle = 0.3;
@@ -1963,7 +2084,8 @@ int main() {
 		{"ffb low-speed fade", TestFfbLowSpeedFade},
 		{"ffb kerb rumble", TestFfbKerbRumble},
 		{"ffb slip buzz", TestFfbSlipBuzz},
-		{"ffb gyro off by default", TestFfbGyroOffByDefault},
+		{"ffb dynamic damping", TestFfbDynamicDamping},
+		{"ffb AC/ACC settings", TestFfbAcAccSettings},
 		{"stall restart", TestStallRestart},
 		{"car contact", TestCarContact},
 		{"set gear", TestSetGear},
