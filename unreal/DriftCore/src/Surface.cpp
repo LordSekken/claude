@@ -76,6 +76,14 @@ SurfaceModel DefaultModel() {
 	detail(Surface::Paint, 0.001, 0.35, 0.0, 0.0, 16.0);
 	detail(Surface::Paving, 0.005, 0.07, 0.0, 0.003, 12.0);
 	detail(Surface::Dust, 0.004, 0.28, 0.0, 0.0, 16.0);
+	// AC system/data/surfaces.ini VIBRATION_GAIN / VIBRATION_LENGTH (FFB rumble channel): the kerb is
+	// a 1.0-gain, 1.5 m sawtooth; grass and sand rumble weaker (0.2) at 0.6 m and 0.3 m.
+	m.surface[static_cast<int>(Surface::Kerb)].vib_gain = 1.0;
+	m.surface[static_cast<int>(Surface::Kerb)].vib_len = 1.5;
+	m.surface[static_cast<int>(Surface::Grass)].vib_gain = 0.2;
+	m.surface[static_cast<int>(Surface::Grass)].vib_len = 0.6;
+	m.surface[static_cast<int>(Surface::Sand)].vib_gain = 0.2;
+	m.surface[static_cast<int>(Surface::Sand)].vib_len = 0.3;
 	// DR2 loose-surface degradation (surface_materials.xml, gravel family GLD_): when a track degrades,
 	// the bump amplitude doubles and the wavelength shortens to 0.9 of its fresh value.
 	auto degrade = [&](Surface s, double amp_scale, double wave_scale) {
@@ -156,6 +164,8 @@ SurfaceSampleInfo GetSurfaceSample(Surface s) {
 	out.road = t.road ? 1.0 : 0.0;
 	out.kerb = s == Surface::Kerb ? 1.0 : 0.0;
 	out.loose = (!t.road && s != Surface::Kerb) ? 1.0 : 0.0;
+	out.vib_gain = t.vib_gain;
+	out.vib_len = t.vib_len;
 	if (g_model.legacy_flat) {
 		out.grip = t.legacy_grip;
 		out.dynamic_grip = t.legacy_grip;
@@ -185,6 +195,7 @@ void AddSurfaceContact(SurfaceContact& out, Surface s, double weight) {
 
 void NormalizeSurfaceContact(SurfaceContact& c) {
 	double sum = 0.0, rough = 0.0, drag = 0.0, road = 0.0, kerb = 0.0, loose = 0.0, grip = 0.0;
+	double vibg = 0.0, vibl = 0.0, vibln = 0.0;
 	int dom = static_cast<int>(Surface::Asphalt);
 	double dom_w = 0.0;
 	for (int i = 0; i < kSurfaceCount; ++i) {
@@ -197,6 +208,8 @@ void NormalizeSurfaceContact(SurfaceContact& c) {
 		road += w * si.road;
 		kerb += w * si.kerb;
 		loose += w * si.loose;
+		vibg += w * si.vib_gain;
+		if (si.vib_gain > 0.0 && si.vib_len > 0.0) { vibl += w * si.vib_len; vibln += w; }
 		grip += w * si.grip;
 		if (w > dom_w) { dom_w = w; dom = i; }
 	}
@@ -210,6 +223,8 @@ void NormalizeSurfaceContact(SurfaceContact& c) {
 	c.road = road / sum;
 	c.kerb = kerb / sum;
 	c.loose = loose / sum;
+	c.vib_gain = vibg / sum;
+	c.vib_len = vibln > 0.0 ? vibl / vibln : 0.0;
 	c.dominant = dom;
 }
 

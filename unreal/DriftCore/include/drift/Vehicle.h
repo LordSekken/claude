@@ -37,6 +37,8 @@ struct SurfaceSampleInfo {
 	double road = 1.0;
 	double kerb = 0.0;
 	double loose = 0.0;
+	double vib_gain = 0.0;   // AC VIBRATION_GAIN: FFB vibration amplitude for a wheel on this surface
+	double vib_len = 0.0;    // AC VIBRATION_LENGTH: FFB vibration wavelength in metres (sawtooth)
 };
 // A tyre footprint's blended contact: surface weights across the samples plus the resulting grip,
 // roughness and drag, and the rubber state under the footprint (racing-line rubber film 0..1, loose
@@ -50,6 +52,8 @@ struct SurfaceContact {
 	double road = 1.0;
 	double kerb = 0.0;
 	double loose = 0.0;
+	double vib_gain = 0.0;   // blended AC vibration gain (share-weighted)
+	double vib_len = 0.0;    // blended AC vibration wavelength (m), mean over vibrating surfaces
 	double rubber = 0.0;
 	double marbles = 0.0;
 	int dominant = static_cast<int>(Surface::Asphalt);
@@ -78,6 +82,10 @@ struct SurfaceTuning {
 	// a track degrades (DR2 gravel family: amplitude x2.0, wavelength x0.9).
 	double bump_amp_degraded_scale = 1.0;
 	double bump_wave_degraded_scale = 1.0;
+	// AC surfaces.ini VIBRATION_GAIN / VIBRATION_LENGTH: the FFB vibration channel (kerb sawtooth).
+	// Stock AC: Kerb 1.0 / 1.5 m, Grass 0.2 / 0.6 m, Sand 0.2 / 0.3 m, others 0.
+	double vib_gain = 0.0;
+	double vib_len = 0.0;
 };
 // Racing-line rubber and off-line marbles (rubber layer over hard road surfaces). Sliding tyres lay
 // embedded rubber under the contact patch (more grip); loose rubber clumps (marbles) are thrown to the

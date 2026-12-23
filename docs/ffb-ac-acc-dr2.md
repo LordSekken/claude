@@ -32,7 +32,7 @@ constant we chose. No game code is copied; DriftCore uses its own implementation
 | Damper | `onTyresStepCompleted`: `DAMPER_GAIN * lerp(DAMPER_MIN,1,clamp(1 - kmh*0.1))` (1 parked → min by 10 km/h); owner GAIN 1 MIN 0; `GUID_Damper` | `sendFF` damper argument: 0.8 constant in normal branch; alternate branch `lerp(0.5, physics+0x1dc, clamp(kmh/10)) * physics+0x1e0` or 0.5→+0x1dc when `FUN_14345cd90()` (condition not confirmed) | Damper not used by the effect list; DI ramp/spring effects available in device layer `FUN_140cc2280` | `damper_gain` 1 × lerp(min 0, 1, 1 - kmh/10): matches AC formula |
 | Spring effect | None: `InputDevice::initFF 0x14023f580` creates only `GUID_ConstantForce` and `GUID_Damper` | Not checked (AC-style request path has no spring in sendFF) | `FFBSoftLockEffect` (RTTI, class effect) and DI spring/ramp wrappers present | **Changed: `ffb_spring_ = 0` always.** Helper source still creates a spring effect with coefficient 0 (harmless; AC creates none) |
 | Road effect | `Car::pollControls 0x140274e70`: `sin(vibrationPhase*30) * clamp(|accG.y|,0,1) * clamp(speed,0,1)`, phase += speed*dt (30 rad/m); ROAD=0.5 | Strings `RoadEffects` 0x3c6ab00 / `ffRoadEffect`; vibration function not located (ACC code differs; unconfirmed) | Surface effects are separate classes (`FFBEffectSkid`, `FFBEffectSuspension`, `FFBEffectCollision`, `FFBTriggerEffect`, `FFBEffectCattleGrid`, `Split` sampler) with `ffb_surface` gain; not an IMU road-buzz formula | Same AC formula: `road_effects` 0.50 × |vertical body g| (20 ms smoothed), sine at `speed*30/2π` Hz; wheel vibration floats added by helper |
-| Kerb effect | `pollControls`: surface sawtooth `VIBRATION_GAIN × saw(phase, VIBRATION_LENGTH) × clamp(Fz_FL) × clamp(Fz_FR,0,1) × clamp(speed,0,1)`; per-surface constants, not in `controls.ini` | Strings `KerbFFVibrationsGain` 0x3c652c0, `curbPressureLossMult`; formula not located (unconfirmed) | `FFBEffectSuspension` understeer/suspension curve; no per-surface kerb formula found; `ffb_surface` and surface types | `kerb_effects` 0.20 × 0.6 (our stripe length guess) × kerb footprint × speed gate × fronts-loaded gate; sawtooth at `speed/0.6` Hz. `0.6` and gating are guesses |
+| Kerb effect | `Car::pollControls 0x140274e70`: per-wheel surface `VIBRATION_GAIN` / `VIBRATION_LENGTH` from `surfaces.ini` (stock: KERB 1.0 / 1.5 m, GRASS 0.2 / 0.6 m, SAND 0.2 / 0.3 m, others 0). A wheel counts if its surface has both > 0. Channel: amp = **max** gain, wavelength = **mean** length of those wheels; `saw(distance, wavelength) × clamp(Fz_FL,0,1) × clamp(Fz_FR,0,1) × clamp(speed,0,1)`; phase += speed·dt (distance, m) | Strings `KerbFFVibrationsGain` 0x3c652c0, `curbPressureLossMult`; formula not located (unconfirmed) | `FFBEffectSuspension` understeer/suspension curve; no per-surface kerb formula found; `ffb_surface` and surface types | **Changed**: per-surface `vib_gain` / `vib_len` on `SurfaceTuning` (Kerb 1.0 / 1.5, Grass 0.2 / 0.6, Sand 0.2 / 0.3, rest 0), blended into `SurfaceContact.vib_gain` / `.vib_len`. Channel = `kerb_effects × max gain × fronts-loaded × speed gate`, sawtooth at `speed / mean length` Hz. Old 0.6 constant removed |
 | Slip buzz | `pollControls`: `s = max(0.75 * normalised slip)` over 4 wheels, `s = s*s` if <=1, `sin(slipPhase*120) * clamp(0.4*s,0,1) * clamp(speed,0,1)`; SLIPS=0.09 | Tyre sliding/friction effects in tyre solver; FFB vibration formula not located (unconfirmed) | `FFBEffectSkid` copies a stored 15-sample curve (`FUN_14078d890` returns `DAT_1415a9e80`); derived from tyre slip/friction channels, not AC's formula | Same AC formula: 0.09 × clamp(0.4*s) × 19.1 Hz sine, amps pre-multiplied by gain for helper (gain=1) |
 | ABS effect | `pollControls`: 100 Hz square wave while ABS active; ABS=0.21 | Strings exist; not located | `FFBBurstWarning` (RTTI) / trigger effects | Slot silent (`abs_effects` 0.21 unused); no ABS in DriftCore |
 | Other effects | Soft lock / center boost / understeer options (`FF_ENHANCEMENT`, `FF_TWEAKS`), all 0 in owner config; flat-spot sawtooth | Soft lock + center boost fields (`setCommandsSettings`: +0x1f0/+0x1f4/+0x1f8) | `FFBCenterWheelEffect`, `FFBSoftLockEffect`, `FFBEffectLateral`, `FFBEffectRev`, `FFBEffectCollision`, `FFBBurstWarning`, `FFBEffectCattleGrid`, `FFBSamplerEffect`, `FFBAddCombinator`, `FFBBlendCombinator` | Not implemented (AC owner values are 0) |
@@ -54,10 +54,22 @@ constant we chose. No game code is copied; DriftCore uses its own implementation
    total force. LUT is close to linear and slightly above it (0.1→0.087, 0.5→0.479, 0.9→0.853,
    1→1).
 5. `InputDevice::sendFF 0x14023f9b0`: constant force ×10000; damper ×10000. No spring.
-6. Vibrations (`Car::pollControls 0x140274e70`): kerb sawtooth (per-surface VIBRATION_GAIN /
-   VIBRATION_LENGTH, gated by front loads and speed), road `sin(30 rad/m) × |body vertical g|`,
-   slip `sin(120 rad/s) × 0.4 × s` (19.1 Hz), ABS 100 Hz square. `DICarControl::setVibrations
-   0x140081010` sums them clamped to ±1.
+6. Vibrations (`Car::pollControls 0x140274e70`), all × `clamp(speed m/s, 0, 1)` and clamped
+   +-1 in `DICarControl::setVibrations 0x140081010`:
+   - Phase: `vibrationPhase += speed × dt`, so phase is distance in metres. The slip phase
+     advances with `dt` (time).
+   - Curb: any tyre whose `surfaceDef` has `vibrationGain > 0` and `vibrationLength > 0` counts
+     (stock AC: KERB, GRASS, SAND). Amp = max gain of those tyres; wavelength = mean length.
+     `saw(phase, wavelength) × clamp(Fz_FL,0,1) × clamp(Fz_FR,0,1) × maxGain` (front loads only,
+     even if a rear wheel is the one on the kerb).
+   - Road: `sin(phase × 30) × clamp(|body accG.y|, 0, 1)` (30 rad/m).
+   - Slip: `s = max over 4 tyres of 0.75 × ndSlip`; if `s <= 1` then `s = s²`; amp =
+     `clamp(0.4 × s, 0, 1)`; `sin(slipPhase × 120 rad/s)` (19.1 Hz).
+   - ABS: `squareWave(physicsTime, 100 Hz) × clamp(speed)` while ABS is active.
+   - Engine: rpm fraction `(rpm/60)/(limiter fraction)` is also passed to the provider.
+7. Surface data for the curb formula comes from `SurfaceDef` (see `docs/dr2-road-feel.md`
+   section 10). `SurfacesManager::loadSurfaceDefinitions 0x1401afad0` never reads a
+   `GRANULARITY` key (the field stays 0), and no stock surface sets it.
 
 ## What was different in DriftCore after b30db16, and status now
 
@@ -69,7 +81,7 @@ constant we chose. No game code is copied; DriftCore uses its own implementation
 | Vibrations bypass LUT / added after gain | AC `(ff+vib)*gain` then LUT; DriftCore adds vib after `FfbShape` (helper sums `f + v*gain`, gain field 1) | **Open**: needs helper protocol/table change (helper source `drift-sim/native/ffb/ffb_helper.c`); magnitude difference is small with `g920.lut` (≤ ~5 % at mid force) | Proven gap (AC `sendFF` order) |
 | `FfbSteerFall` 0.70 from 0.60 | AC code has no steer-dependent multiplier | **Kept** as measured AC live-run compensation; label as fit, not code fact. Do not remove without a new AC log at high steer | Measured, not in code |
 | `FfbGain` 0.90 vs AC FF_GAIN 0.7 | AC final gain = FF_GAIN × FFMULT; DriftCore folds FFMULT 1.8 into `ffb_torque_ref` (0.7 × 1.8 ≈ 1.26 before torque scaling, tuned to 0.90) | Equivalent by design; not a code gap | Proven structure, calibrated values |
-| Kerb stripe 0.6 m and load gating | AC uses per-surface `VIBRATION_LENGTH` / `VIBRATION_GAIN` and clamp(Fz_FL)×clamp(Fz_FR); DriftCore uses 0.6 m constant and front-contact gate | Open; `0.6` is a guess (matches common kerb stripe). Surface table not read from AC tracks | Guess |
+| Kerb stripe 0.6 m and load gating | AC: per-surface `VIBRATION_GAIN` / `VIBRATION_LENGTH`; amp = max gain of vibrating wheels, wavelength = mean length; gated by clamp(Fz_FL)×clamp(Fz_FR) | **Fixed**: per-surface gain/length (stock KERB 1.0 / 1.5 m, GRASS 0.2 / 0.6, SAND 0.2 / 0.3). Kerb rate is now `speed/1.5` Hz (was `speed/0.6`), kerb amp 1.0/0.6 = 1.67x higher. Test updated | Proven (AC `pollControls`, stock `surfaces.ini`) |
 | Fuel/damper matches | AC damper formula vs DriftCore identical | Match | Proven |
 | Filter | AC 1-pole at 333 Hz with weight 0.04 per step; DriftCore `pow(0.04, dt*333)` = same continuous pole | Match | Proven |
 | Gyro | AC owner off; DriftCore `dynamic_damping` 0 | Match (default) | Proven |
@@ -207,12 +219,13 @@ Remaining known differences (documented, not changed):
   protocol/LUT change.
 - Helper source still creates a DirectInput spring effect (strength 0); AC creates none.
 - `FfbSteerFall` is a measured compensation, not AC code.
-- Kerb stripe length 0.6 m and front-load gating are estimates; AC uses per-surface constants.
+- Kerb stripe length and gain now follow AC (1.5 m / 1.0 for the kerb, 0.2 for grass and sand).
+  The front-load gate is still a boolean (AC uses clamp(Fz,0,1) × clamp(Fz,0,1)).
 
 ## Still needed from Zac
 
 - Another AC drive with the FFB logger at high countersteer angles (to re-check `FfbSteerFall`
-  against the real torque path) and on a kerb (to replace the 0.6 m guess).
+  against the real torque path). The kerb 0.6 m guess is now replaced by AC's `VIBRATION_LENGTH`.
 - An ACC run with logging on the rig (to confirm the vibration formula and the `FUN_14345cd90`
   damper branch, which are unconfirmed from static analysis).
 - A DR2 run with logging only if we want its per-car effect gains/curves; no code change is

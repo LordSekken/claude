@@ -698,7 +698,18 @@ void TestFfbNoWholeForceFade() {
 }
 
 void TestFfbKerbRumble() {
-	// Every wheel on a kerb surface: a sawtooth rumble whose rate follows speed (0.6 m stripes).
+	// Every wheel on a kerb surface: a sawtooth rumble whose rate follows speed (AC stock kerb:
+	// VIBRATION_GAIN 1.0, VIBRATION_LENGTH 1.5 m; grass and sand rumble weaker at their own length).
+	const SurfaceSampleInfo svk = GetSurfaceSample(Surface::Kerb);
+	const SurfaceSampleInfo svg = GetSurfaceSample(Surface::Grass);
+	const SurfaceSampleInfo svs = GetSurfaceSample(Surface::Sand);
+	CHECK(std::fabs(svk.vib_gain - 1.0) < 1e-9 && std::fabs(svk.vib_len - 1.5) < 1e-9,
+	      "kerb vibration %g / %g m", svk.vib_gain, svk.vib_len);
+	CHECK(std::fabs(svg.vib_gain - 0.2) < 1e-9 && std::fabs(svg.vib_len - 0.6) < 1e-9,
+	      "grass vibration %g / %g m", svg.vib_gain, svg.vib_len);
+	CHECK(std::fabs(svs.vib_gain - 0.2) < 1e-9 && std::fabs(svs.vib_len - 0.3) < 1e-9,
+	      "sand vibration %g / %g m", svs.vib_gain, svs.vib_len);
+	CHECK(GetSurfaceSample(Surface::Asphalt).vib_gain == 0.0, "asphalt has no rumble channel");
 	FlatWorld w;
 	w.grass_x = -1.0;   // everything is "outer"
 	w.outer = Surface::Kerb;
@@ -708,7 +719,7 @@ void TestFfbKerbRumble() {
 	Run(3.0, v, w);
 	const Vehicle::FfbVib& k = v.FfbVibration(Vehicle::kVibKerb);
 	CHECK(k.amp > 0.05 && k.wave == Vehicle::FfbWave::Saw, "kerb rumble amp %g", k.amp);
-	CHECK(std::fabs(k.hz - v.Speed() / 0.6) < 1.0, "kerb rate %g Hz at %g m/s", k.hz, v.Speed());
+	CHECK(std::fabs(k.hz - v.Speed() / 1.5) < 1.0, "kerb rate %g Hz at %g m/s", k.hz, v.Speed());
 	FlatWorld road;
 	Vehicle r = Settled(TestCar(), road);
 	r.in.throttle = 0.5;

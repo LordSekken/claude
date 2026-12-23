@@ -1023,23 +1023,33 @@ void Vehicle::FfbCommon(double dt) {
 	// them to the force and scales both by the gain, so amps here are in full-force units.
 	const double on = Clamp(speed, 0.0, 1.0);
 	const double fx = Clamp(ffb.gain, 0.0, 2.0);
-	double kerb = 0.0, fronts_loaded = fronts > 0 ? 1.0 : 0.0, slip = 0.0;
+	double fronts_loaded = fronts > 0 ? 1.0 : 0.0, slip = 0.0;
+	double vib_gain = 0.0, vib_len_sum = 0.0;
+	int vib_n = 0;
 	for (const WheelState& wh : wheels_) {
 		if (wh.front && wh.fz < 1.0) fronts_loaded = 0.0;
 		if (!wh.contact) continue;
-		// Blended footprint inputs: the kerb share of the footprint, not a per-surface flag at the centre.
-		kerb = std::fmax(kerb, wh.contact_sample.kerb);
+		// AC Car::pollControls: a wheel on a surface with VIBRATION_GAIN / VIBRATION_LENGTH asks for the
+		// rumble channel; the channel takes the max gain and the mean wavelength of those wheels.
+		const SurfaceContact& cs = wh.contact_sample;
+		if (cs.vib_gain > 1e-6 && cs.vib_len > 1e-6) {
+			vib_gain = std::fmax(vib_gain, cs.vib_gain);
+			vib_len_sum += cs.vib_len;
+			++vib_n;
+		}
 		// Normalised slip (1 = at the tyre's peak), any wheel.
 		const TireParams& tp = wh.tire.Params();
 		const double nd = std::hypot(wh.slip_angle / tp.peak_slip_angle, wh.slip_ratio / tp.peak_slip_ratio);
 		slip = std::fmax(slip, 0.75 * nd);
 	}
 	if (slip <= 1.0) slip *= slip;
-	// Kerb (AC curbs): sawtooth over distance, stripes ~0.6 m (surface VIBRATION_LENGTH), any wheel.
+	// Rumble (AC curbs): sawtooth over distance, amplitude = surface VIBRATION_GAIN, wavelength =
+	// surface VIBRATION_LENGTH (kerb 1.5 m), gated by the front loads and speed like AC.
 	FfbVib& vk = ffb_vib_[kVibKerb];
 	vk.wave = FfbWave::Saw;
-	vk.amp = kerb > 0.0 && fronts_loaded > 0.0 ? ffb.kerb_effects * 0.6 * kerb * on * fx : 0.0;
-	vk.hz = Clamp(speed / 0.6, 1.0, 200.0);
+	const double vib_len = vib_n > 0 ? vib_len_sum / vib_n : 1.5;
+	vk.amp = vib_gain > 0.0 && fronts_loaded > 0.0 ? ffb.kerb_effects * Clamp(vib_gain, 0.0, 1.0) * on * fx : 0.0;
+	vk.hz = Clamp(speed / vib_len, 1.0, 200.0);
 	// Road (AC gforce / ACC road effects): sin(30 rad per metre travelled) x |body vertical g|. That
 	// is the real road detail (coarse asphalt, paving, seams) coming up through the suspension.
 	FfbVib& vr = ffb_vib_[kVibRoad];

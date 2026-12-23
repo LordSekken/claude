@@ -357,7 +357,17 @@ Already in DriftCore before this job (same shape as DR2, own numbers):
 - Rubber film (racing line) and loose marbles field with grip effect, deposition and sweep
   (`AddRubber`, `AddMarbles`, `SweepMarbles`). This has no DR2 counterpart (DR2 has none).
 
-Added in this job, from the DR2 surface material data:
+Added in this pass (2026-12-23), from AC `surfaces.ini` and `Car::pollControls`:
+
+- **Per-surface FFB rumble gain and length.** `SurfaceTuning` has `vib_gain` and `vib_len`
+  (AC `VIBRATION_GAIN` / `VIBRATION_LENGTH`): Kerb 1.0 / 1.5 m, Grass 0.2 / 0.6 m, Sand
+  0.2 / 0.3 m, others 0 (AC stock `system/data/surfaces.ini`). `SurfaceContact` blends them over
+  the footprint (gain share-weighted, length = mean over vibrating surfaces). The kerb FFB
+  channel now uses max gain, mean length, front-load gate and speed gate like AC: amplitude is
+  1.67x the old value and frequency is `speed/1.5` Hz (was `speed/0.6`). This changes FFB
+  vibration only; tyre forces, grip and drift numbers do not change.
+
+Added earlier, from the DR2 surface material data:
 
 - **Surface degradation** of the bump texture, matching DR2's degraded scales. `SurfaceModel`
   has a `degradation` level 0..1 (0 = fresh, the default). At level 1 the bump amplitude and
@@ -404,5 +414,159 @@ Still not proven:
    which solver slot through the compound setter `FUN_140743780` / `FUN_140741f10`.
 3. The consumer of the `slowdown` magnitude (`MECHANICS +0x28`) and its speed ramp fields.
 
+Note on item 2 added 2026-12-23: the surface material does not write solver slots. `FUN_140743780`
+(the compound parameter setter) has one caller, `FUN_140732420`, which reads car setup channel 9
+(compound index). `FUN_140741f10` rebuilds the wheel tyre state from the compound template when
+the wheel's material handle changes (`FUN_1407307f0`); the material handle comes from the world
+raycast hit. So the material only chooses the compound, and the compound data fills the slots.
+
 None of these blocks the items implemented above: the degraded scales, the bump values and
 the static-to-dynamic relation are read directly from DR2's data file and loader code.
+
+## 10. Assetto Corsa road surface and tyre path (proven, acs.exe with acs.pdb, 2026-12-23)
+
+Source: `E:/SteamLibrary/steamapps/common/assettocorsa/acs.exe` (names from the shipped PDB),
+decompiled into `C:/Dev/ac_re/decomp_acs` (private), and the game's own
+`system/data/surfaces.ini` and track `data/surfaces.ini` files.
+
+### 10.1 Surface table: per-track `surfaces.ini` -> `SurfaceDef`
+
+- `SurfacesManager::loadSurfaceDefinitions 0x1401afad0` reads `[SURFACE_n]` sections in order
+  (`SURFACE_0`, `SURFACE_1`, ... until a section is missing). Keys read: `KEY`, `FRICTION`,
+  `DAMPING`, `SIN_HEIGHT`, `SIN_LENGTH`, `VIBRATION_GAIN`, `VIBRATION_LENGTH`, `WAV`,
+  `WAV_PITCH`, `DIRT_ADDITIVE`, `BLACK_FLAG_TIME`, `IS_VALID_TRACK`, `IS_PITLANE`. The file has
+  `FF_EFFECT` too, but the loader does not read it. No `GRANULARITY` key is read, so the
+  `granularity` field stays 0 in stock AC.
+- `SurfaceDef` fields (PDB names, copied by value into `TrackAvatar::getSurfaceDescFromMeshName
+  0x1401c8300`): `wavString`, `wavPitchSpeed`, `userPointer`, `gripMod` (= FRICTION), `sectorID`,
+  `dirtAdditiveK`, `collisionCategory` (default 1), `isValidTrack`, `blackFlagTime`,
+  `sinHeight`, `sinLength`, `isPitlane`, `damping`, `granularity`, `vibrationGain`,
+  `vibrationLength` (default 1.5).
+- Selection: the track physics mesh node name is uppercased and looked up in the surface map by
+  `KEY` (`TrackAvatar::getSurfaceDescFromMeshName`, `SurfacesManager::getSurface 0x1401af340`).
+  A leading integer in the node name becomes `sectorID`. Each collision object stores its
+  `SurfaceDef` pointer; `Track::rayCast 0x140278bb0` returns it with the hit. With a numeric
+  prefix the default def keeps grip 1.0, damping 0, granularity 0, vibrationGain 0, length 1.5.
+- Changes are instant at a mesh boundary: `Tyre::step` overwrites `this->surfaceDef` from the
+  ray hit every step, so there is no footprint blend across surfaces (ACC has an N-ray
+  footprint blend when a detail flag is set).
+- No spatial grip map: `Track::step 0x140278d20` computes one `dynamicGripLevel` for the whole
+  track = `baseGrip + laps × gripPerLap`, clamped 0.85..1.0.
+
+Stock AC `system/data/surfaces.ini` (measured):
+
+| KEY | FRICTION | DAMPING | SIN_HEIGHT / LENGTH | VIBRATION_GAIN / LENGTH | DIRT_ADDITIVE | IS_VALID_TRACK |
+|---|---|---|---|---|---|---|
+| ROAD | 1.0 | 0 | 0 / 0 | 0 / 0 | 0 | 1 |
+| KERB | 0.92 | 0 | 0 / 0 | 1.0 / 1.5 m | 0 | 1 |
+| GRASS | 0.6 | 0 | 0.03 / 0.5 | 0.2 / 0.6 m | 1 | 0 |
+| SAND | 0.8 | 0.1 | 0.04 / 0.5 | 0.2 / 0.3 m | 1 | 0 |
+
+Track `data/surfaces.ini` files override these per track and add their own keys (for example
+`CUT`, `WIDECORNER`, `RUMBLE`, `CONCRETE`, `OLD-TARMAC`, `NEW-PATCH`). Measured examples: a mod
+track sets `GRASS FRICTION 0.93` and `CUT 0.98` (IS_VALID_TRACK 0), another sets `GRASS 0.85`.
+So "extra grip outside the track" is just the track's own `FRICTION` for its off-track keys;
+AC has no hidden off-track grip bonus. `IS_VALID_TRACK = 0` only feeds penalties:
+`LapInvalidator::step 0x1402c0580` counts wheels on invalid surfaces and `allowedTyresOut`,
+and `TimeAttack::updatePenalties 0x1401be2c0` takes points when more than 2 wheels are off.
+
+### 10.2 What each surface field does in the wheel step
+
+- `Tyre::step 0x140283800`: one ray per wheel, from hub + 2 m straight down (world -Y), only if
+  the hub's up axis y > 0.35. The contact normal is clamped to 16.3 deg from the wheel up axis
+  (`acos 0.96`). Load = point spring-damper on the ray depth (`Tyre::addGroundContact
+  0x14027d980`), no footprint.
+- Roughness: `sinHeight`/`sinLength` lower the contact point:
+  `contact.y -= (sin(L·x)·cos(L·z) + 1) · H`. It is a dip of 0..2H (never a lift) at wavelength
+  2π/L; the normal is not changed, so the suspension load changes. `granularity` (if ever set)
+  would add 3 sine layers (freq 1, 5.8, 11.4; amp 0.005, 0.005, 0.01, × -0.6).
+- Damping: `damping > 0` adds a body force `-damping · v_body · mass` per wheel (SAND 0.1).
+- Grip: in `Tyre::addTyreForcesV10 0x14027ed60` the SCTM grip input is
+  `getCorrectedD(1.0, wearMult) · surface.gripMod · track.dynamicGripLevel`. `getCorrectedD
+  0x140280190` = thermal model (temperature, camber) × pressure correction × wear curve.
+  The old model (`Tyre::addTyreForces 0x14027e1a0`, `tyres.ini VERSION < 10`) multiplies Fx
+  and Fy by `dynamicGripLevel · gripMod` at the end instead.
+- Dirt: `Tyre::stepDirtyLevel 0x1402843d0` (called every step with rim speed `|ω|·R_eff` and
+  dt): while `dirty < 5`, `dirty += rimSpeed · dirtAdditiveK · 0.03 · dt`; on surfaces with
+  `dirtAdditiveK == 0` it cleans at `0.015 · rimSpeed · dt`. The result scales Fx, Fy and Mz by
+  `max(0.8, 1 - 0.05 · dirty)` (up to 20 % loss). The dirt stays on the tyre when the car
+  returns to the track.
+- Special surface path (`Tyre::addTyreForces`): if `SurfaceDef.granularity != 0`, the shape
+  becomes `1 - exp(-14·slip)`, `D = 0.65`, and `gripMod` is forced to 1.0. Stock AC never sets
+  `granularity`, so this is dead code in the shipped game.
+
+### 10.3 Tyre grip curve (both AC models)
+
+- SCTM (`SCTM::solve 0x14044bc20`, `Tyre::addTyreForcesV10`): camber thrust as a slip offset
+  `alpha + sin(gamma)·CAMBER_GAIN`; `Dy = DY(Fz)·mu / (1 + 0.2·wear%)`; camber on Dy via
+  `DCAMBER_0/1` or a LUT; `SPEED_SENSITIVITY` reduces D with slip speed; peak slip
+  `s_pk = tan(FLA)·(1 + 0.75·(mu-1))·(1 + grain%) / (1 + PRESSURE_FLEX_GAIN·(P/P_ideal-1))`;
+  combined slip `s = (|ty|^n + |tx|^n)^(1/n)`; shape `1-(1-t)^3` to the peak, then
+  `L + (1-L)/(1 + (s - s_pk)·FALLOFF_SPEED)`; forces `D·Fz·g·component/s`; aligning trail
+  `(1.1·(3-2t2)·t2² - 0.1)·len·0.12` with `t2 = clamp(1 - 0.8·ns)`; relaxation length
+  `lerp(2·RL·(1 + 0.3·(Fz/FZ0 - 1)), RL, clamp(ns,0,1))` low-passed with `k = |v|·dt/L_r`
+  clamped 0.04..1.
+- Old model (`Tyre::addTyreForces 0x14027e1a0`, VERSION < 10, used by the Miata and RX-7):
+  friction opposite the sliding velocity; `Dy = (DY0 + DY1·Fz/2000)/(1 + 0.2·wear)`; camber
+  boost when camber and lateral slide have opposite signs; `D / (1 + SPEED_SENSITIVITY·V_s)`;
+  shape `3t(1-t)²(1+XMU) + 3t² - 2t³` below the peak (peak 1.034 at t = 0.673) and flat 1.0
+  past the peak (no falloff).
+- Surface grip is applied as a straight multiplier on D in both models, so a surface change
+  moves the whole force curve by the same factor.
+
+### 10.4 How AC values reach the tyre force and the FFB
+
+- Force: `Tyre::addTyreForcesV10` builds the force at the contact patch, then `Tyre::step`
+  adds the hub force (suspension `addForceAtPos`, `0x1402c0bf0`) and the wheel Mz torque.
+- FFB torque: `Car::getSteerFF 0x140272180` = sum of the two front `Suspension::getSteerTorque`
+  values (tyre force × kingpin axis + Mz · axis, accumulated by `Suspension::addForceAtPos`
+  and `Suspension::addTorque 0x1402c0f10`), 1-pole filtered with `FILTER_FF` (owner 0.04 at
+  333 Hz), `×(1.4·FF_MULT)`, then low-speed gain, gain, LUT and DirectInput send
+  (`DICarControl::sendFF 0x140080e40`). Surface data reaches this torque only through the
+  tyre force and the tyre Mz; surface damping is a body force and does not enter FFB.
+- FFB vibrations: `Car::pollControls 0x140274e70` builds them from the per-tyre `surfaceDef`
+  fields (`VIBRATION_GAIN` / `VIBRATION_LENGTH` for the curb sawtooth, plus road and slip
+  buzz; exact formula in `docs/ffb-ac-acc-dr2.md`). They are added before gain and LUT.
+- So AC has three ways a surface changes the wheel: (1) grip multiplier on D (FRICTION +
+  track `dynamicGripLevel` + dirt), (2) vertical contact-point dip (`SIN_HEIGHT`) and body
+  damping (DAMPING), (3) FFB vibration gain and wavelength (`VIBRATION_GAIN` / `VIBRATION_LENGTH`).
+  ACC replaces FRICTION with dry/wet grip + a Perlin/puddle grip level and adds an N-ray
+  footprint (section 10.1).
+
+## 11. AC compared with DR2, and what DriftCore can borrow
+
+| Road-feel item | DR2 | AC |
+|---|---|---|
+| Surface description | `surface_materials.xml`: 316 named materials with inheritance; `MATERIAL` + `MECHANICS` structs; per-material friction, dynamicFrictionMax/Speed, bumps, degraded scales, tyre_code, slowdown | Per-track `surfaces.ini`: one flat `SurfaceDef` per mesh key; FRICTION, DAMPING, SIN_HEIGHT/LENGTH, VIBRATION_GAIN/LENGTH, DIRT_ADDITIVE, IS_VALID_TRACK |
+| Where it is stored | Per material, parsed by `FUN_140da3430`; copied to listeners | Per track file, loaded by `SurfacesManager::loadSurfaceDefinitions`; copied into every collision object |
+| Surface lookup | Raycast hit -> material handle -> tyre compound (`FUN_1407307f0`); physics also uses the hit normal/slope from `FUN_14073be80` | Raycast hit -> `SurfaceDef` pointer stored on the collision object (`Track::rayCast`) |
+| Roughness | bumpsmagnitude / wavelength per material, degraded scales; consumer not proven | `sinHeight` / `sinLength` sine dip at the contact point (0..2H), applied every step; dead `granularity` noise layers |
+| Grip change with slip | Material friction + dynamicFrictionMax/ Speed; the solver uses peak friction (`p1[0]`) and a slip curve per tyre compound (section 2) | `FRICTION` multiplies the whole tyre D curve; the curve itself comes from the tyre model (SCTM or old) |
+| Track-wide grip change | None proven (no laps-based global grip found) | `dynamicGripLevel = base + laps × perLap`, clamped 0.85..1.0 |
+| Loose surface drag | Solver uses `dynamicFrictionMax` above static on loose surfaces (data) | Body force `-DAMPING · v · mass` per wheel (SAND 0.1) |
+| Dirt on tyres | No per-tyre dirt grip loss found | `stepDirtyLevel`: pick up at 0.03·rimSpeed·dt, clean at 0.015, up to 20 % grip loss |
+| Off-track | Material selection via mesh name; no penalty logic in physics | `IS_VALID_TRACK` only for penalties; off-track grip is the track's own FRICTION (0.6 stock grass, up to 0.93 on mod tracks) |
+| Kerb FFB | No per-material kerb formula; class-based effects | `VIBRATION_GAIN` / `VIBRATION_LENGTH` sawtooth over distance, max gain and mean length over the wheels, front-load gate |
+| Tyre model | Tyre compound state (14 solver slots) + brush tyre (`FUN_1407412e0`) | SCTM (v10+) or velocity brush (v<10); single ray, point spring-damper |
+
+What AC has that DR2 does not (proven in code or data): a per-track editable surface table
+with explicit sine roughness and damping, a tyre dirt layer, a track-wide lap grip, and a
+per-surface FFB vibration channel. DR2 has a richer material list (inheritance, wet remaps,
+tyre codes, degraded scales) but its per-wheel physics consumer of the bump and slowdown
+fields is still not traced.
+
+What DriftCore can safely borrow without copying Kunos code (all implemented already or added
+in this pass):
+
+- Surface material data shape (static/dynamic grip, slip speed, drag, bump amplitude and
+  wavelength, degradation) - already in DriftCore, own numbers.
+- AC's three-channel surface model: grip multiplier, contact-point height dip and FFB
+  vibration gain/length - the vibration channel per surface is added in this pass (section 8).
+- AC's dirt carry-over (pickup on loose surfaces, clean on hard surfaces, soft grip loss) is
+  a simple, data-driven rule; DriftCore has the loose/road flags to support it, but it is not
+  implemented (it would change drift numbers if applied during a run, so it stays a proposal).
+- AC's `dynamicGripLevel` (lap-based track grip) is a single multiplier; DriftCore's rubber
+  film already gives a spatial version.
+
+Not borrowed: AC's `FRICTION` absolute values, `SIN_HEIGHT` numbers for asphalt (0 in stock),
+and the `granularity` path (dead in stock AC).
