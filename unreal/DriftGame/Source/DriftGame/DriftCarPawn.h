@@ -38,6 +38,7 @@ class UInputMappingContext;
 class USpringArmComponent;
 class UStaticMeshComponent;
 class UDriftEngineSynth;
+class UDriftRubberMap;
 class UBoxComponent;
 
 UCLASS()
@@ -178,6 +179,7 @@ private:
 	double NextPhysicsLog = 0.0;
 	bool bAutoShotDone = false;
 	UPROPERTY() TObjectPtr<UDriftEngineSynth> EngineSound;   // procedural engine + tyre sound
+	UPROPERTY() TObjectPtr<UDriftRubberMap> RubberMap;       // racing-line rubber / marble texture on the road
 	bool bLocalStarted = false;
 	double NextNetSend = 0.0;
 	double NextNetLog = 0.0;

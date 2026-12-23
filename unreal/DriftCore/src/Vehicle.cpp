@@ -19,11 +19,24 @@ void SampleFootprint(World& world, const Vec3& from, const Vec3& up, const Vec3&
 
 SurfaceContact ContactFromFootprint(const FootprintGrid& grid) {
 	SurfaceContact c;
+	double rubber = 0.0, marbles = 0.0, total = 0.0;
 	for (int i = 0; i < kFootprintSamples; ++i) {
 		const GroundHit& h = grid.hits[i];
-		if (h.hit) AddSurfaceContact(c, h.surface, 1.0);
+		if (!h.hit) continue;
+		AddSurfaceContact(c, h.surface, 1.0);
+		total += 1.0;
+		// The rubber layer lives on the asphalt: sample the field at each footprint point and blend it
+		// over the same 5 x 3 grid as the surface weights (edges of the line blend across the tyre too).
+		if (h.surface == Surface::Asphalt) {
+			rubber += RubberAt(h.point);
+			marbles += MarblesAt(h.point);
+		}
 	}
 	NormalizeSurfaceContact(c);
+	if (total > 0.0) {
+		c.rubber = rubber / total;
+		c.marbles = marbles / total;
+	}
 	return c;
 }
 
@@ -294,6 +307,45 @@ void Vehicle::SubStep(double dt, World& world) {
 		ti.air_t = air_t;
 		ti.road_t = road_t;
 		wh.tire.Step(wh.ts, ti, dt);
+	}
+
+	// Rubber layer: every sliding road tyre lays embedded rubber under its contact patch and throws
+	// loose marbles to the outside of the slide; a rolling tyre sweeps the marbles off its own patch.
+	// Runs once per body step with the solved contact and slip, so it scales with slip and wheel load.
+	{
+		const SurfaceModel& sm = GetSurfaceModel();
+		for (WheelState& wh : wheels_) {
+			if (!wh.contact || wh.surface != Surface::Asphalt || wh.fz < 1.0) continue;
+			const double slide_x = wh.omega * wh.radius - wh.v_long;
+			const double slide = std::sqrt(slide_x * slide_x + wh.v_lat * wh.v_lat);
+			const double load = Clamp(wh.fz / (sm.rubber_load_ref > 1.0 ? sm.rubber_load_ref : 2500.0), 0.25, 1.6);
+			const double slip = Clamp(slide / (sm.rubber_ref_slip > 0.1 ? sm.rubber_ref_slip : 8.0), 0.0, 1.5);
+			const double force = slip * load;
+			if (slide > sm.rubber_slip_min && sm.rubber_rate > 0.0) {
+				AddRubber(wh.point, sm.rubber_rate * force * dt);
+			}
+			if (slide > sm.marble_slip_min && sm.marble_rate > 0.0) {
+				// Loose rubber is thrown to the outside of the slide (the direction the contact patch
+				// moves over the road), in a fan just beside the line the tyres run on.
+				const Vec3 side = wh.dir_s * (wh.v_lat >= 0.0 ? 1.0 : -1.0);
+				const double amount = sm.marble_rate * force * dt;
+				for (int ring = 0; ring < 2; ++ring) {
+					const double radius = ring == 0 ? 1.0 : 1.55;
+					for (int k = -1; k <= 1; ++k) {
+						const double ang = k * 0.6;   // fan +-34 deg around the slide direction
+						const Vec3 off = (side * std::cos(ang) + wh.dir_f * std::sin(ang)) * radius;
+						AddMarbles(wh.point + off, amount * (k == 0 ? 0.45 : 0.275));
+					}
+				}
+			}
+			if (sm.marble_clear_rate > 0.0) {
+				// Rolling over marbles pushes them out of the contact patch and compacts them.
+				const double sweep = sm.marble_clear_rate * load * dt;
+				SweepMarbles(wh.point, sweep);
+				SweepMarbles(wh.point + wh.dir_f * (wh.radius * 0.25), sweep);
+				SweepMarbles(wh.point - wh.dir_f * (wh.radius * 0.25), sweep);
+			}
+		}
 	}
 
 	// Tyre + suspension forces.

@@ -850,11 +850,16 @@ namespace {
 struct DriftResult { double duration = 0.0, dist = 0.0, max_up = 1.0, slip_grip_max = 0.0; };
 DriftResult BenchDrift(Surface surf, double entry, bool legacy = false) {
 	ResetSurfaceModel();
-	if (legacy) {
+	{
+		// Benchmark the surface curves themselves: no rubber laid or swept during the run.
 		SurfaceModel m = GetSurfaceModel();
-		m.legacy_flat = true;
+		m.rubber_rate = 0.0;
+		m.marble_rate = 0.0;
+		m.marble_clear_rate = 0.0;
+		if (legacy) m.legacy_flat = true;
 		SetSurfaceModel(m);
 	}
+	ResetRubberField();
 	FlatWorld w;
 	w.grass_x = -1.0;
 	w.outer = surf;
@@ -1293,6 +1298,192 @@ void TestSeamKick() {
 	CHECK(std::fabs(on1.first - off.first) > 0.004, "seam gives a steering kick: %.4f vs %.4f", on1.first, off.first);
 	CHECK(std::fabs(on1.first - on2.first) < 1e-6, "seam kick repeats exactly: %.6f vs %.6f", on1.first, on2.first);
 	CHECK(std::fabs(off.first) < std::fabs(on1.first) * 0.5, "no seam, no kick: %.4f", off.first);
+}
+
+void TestRubberBuildsFromSliding() {
+	// Sliding tyres lay embedded rubber under the contact patch (the racing line) and throw loose
+	// marbles beside the slide. The field persists, stays local, lifts grip on the line and lowers it
+	// on the marbles; a rolling tyre sweeps marble clumps off its own footprint.
+	ResetSurfaceModel();
+	ResetRubberField();
+	SetAsphaltSeams(false);
+	FlatWorld w;
+	Vehicle v = Settled(TestCar(), w, 1.0);
+	v.in.direct_steer = true;
+	v.in.steer = 0.55;
+	v.in.throttle = 1.0;
+	v.in.auto_shift = true;
+	Run(8.0, v, w);
+	const RubberFieldStats st = GetRubberFieldStats();
+	std::printf("  rubber field after 8 s donuts: %zu cells, max rubber %.2f, max marbles %.2f, sums %.2f / %.2f\n", st.cells,
+	            st.max_rubber, st.max_marbles, st.sum_rubber, st.sum_marbles);
+	CHECK(st.cells > 20, "sliding tyres wrote the field: %zu cells", st.cells);
+	CHECK(st.max_rubber > 0.1, "rubber builds on the line: max %.2f", st.max_rubber);
+	CHECK(st.max_marbles > 0.02 && st.sum_marbles > 0.05, "marbles build off line: max %.2f sum %.2f", st.max_marbles, st.sum_marbles);
+	CHECK(RubberAt(Vec3(200.0, 0.0, 200.0)) == 0.0 && MarblesAt(Vec3(200.0, 0.0, 200.0)) == 0.0, "field is local to where the tyres slid");
+
+	std::vector<RubberCellSample> cells;
+	RubberFieldCells(cells);
+	RubberCellSample best_r, best_m;
+	for (const RubberCellSample& c : cells) {
+		if (c.rubber > best_r.rubber) best_r = c;
+		if (c.marbles > best_m.marbles) best_m = c;
+	}
+	const SurfaceModel& sm = GetSurfaceModel();
+	const Vec3 up(0, 1, 0), fwd(0, 0, -1), right(1, 0, 0);
+	auto contact_at = [&](const RubberCellSample& c) {
+		const double x = (c.ix + 0.5) * kRubberCellSize, z = (c.iz + 0.5) * kRubberCellSize;
+		FootprintGrid g;
+		SampleFootprint(w, Vec3(x, 1.0, z), up, fwd, right, 0.115, 0.31, 2.0, g);
+		return ContactFromFootprint(g);
+	};
+	const SurfaceContact cr = contact_at(best_r);
+	const double grip_r = SurfaceContactGrip(cr, 4.0);
+	const SurfaceContact cm = contact_at(best_m);
+	const double grip_m = SurfaceContactGrip(cm, 4.0);
+	std::printf("  built line contact: rubber %.2f marbles %.2f grip %.3f | marble contact: rubber %.2f marbles %.2f grip %.3f\n",
+	            cr.rubber, cr.marbles, grip_r, cm.rubber, cm.marbles, grip_m);
+	CHECK(grip_r > 1.0 + 0.5 * sm.rubber_grip_gain * best_r.rubber, "rubbered line has more grip: %.3f (rubber %.2f)", grip_r, best_r.rubber);
+	CHECK(grip_m < 1.0 - 0.5 * sm.marble_grip_loss * best_m.marbles, "marble zone has less grip: %.3f (marbles %.2f)", grip_m, best_m.marbles);
+
+	// Sweeping: a rolling tyre removes loose marbles from the cells under its footprint, rubber stays.
+	const Vec3 mp((best_m.ix + 0.5) * kRubberCellSize, 0.0, (best_m.iz + 0.5) * kRubberCellSize);
+	const double m0 = MarblesAt(mp), r0 = RubberAt(mp);
+	for (int i = 0; i < 120; ++i) SweepMarbles(mp, 0.01);
+	CHECK(MarblesAt(mp) < m0 * 0.6, "tyre sweep clears marbles: %.2f -> %.2f", m0, MarblesAt(mp));
+	CHECK(std::fabs(RubberAt(mp) - r0) < 1e-9, "sweeping leaves the rubber film: %.2f", RubberAt(mp));
+	ResetSurfaceModel();
+	ResetRubberField();
+}
+
+void TestRubberLineVsMarbles() {
+	// Same car, same manoeuvre, three fixed surfaces: clean asphalt, a fully rubbered racing line and a
+	// full marble zone. Braking distance, cornering grip and the kingpin FFB all differ.
+	ResetSurfaceModel();
+	ResetRubberField();
+	SetAsphaltSeams(false);
+	{
+		SurfaceModel m = GetSurfaceModel();
+		m.rubber_rate = 0.0; m.marble_rate = 0.0; m.marble_clear_rate = 0.0;   // hold the seeded field fixed
+		SetSurfaceModel(m);
+	}
+	const SurfaceModel& sm = GetSurfaceModel();
+	auto seed_strip = [&](double rubber, double marbles) {
+		ResetRubberField();
+		const int x0 = static_cast<int>(std::floor(-1.5 / kRubberCellSize));
+		const int x1 = static_cast<int>(std::floor(1.5 / kRubberCellSize));
+		const int z0 = static_cast<int>(std::floor(-75.0 / kRubberCellSize));
+		const int z1 = static_cast<int>(std::floor(3.0 / kRubberCellSize));
+		for (int ix = x0; ix <= x1; ++ix)
+			for (int iz = z0; iz <= z1; ++iz) SetRubberCell(ix, iz, rubber, marbles);
+	};
+	auto grip_at = [&](double x, double z) {
+		FlatWorld w;
+		const Vec3 up(0, 1, 0), fwd(0, 0, -1), right(1, 0, 0);
+		FootprintGrid g;
+		SampleFootprint(w, Vec3(x, 1.0, z), up, fwd, right, 0.115, 0.31, 2.0, g);
+		const SurfaceContact c = ContactFromFootprint(g);
+		return SurfaceContactGrip(c, 4.0);
+	};
+	// Contact grip numbers at the centre of a seeded cell (footprint stays inside one cell).
+	const double px = 0.5 * kRubberCellSize, pz = -10.5 * kRubberCellSize;
+	seed_strip(0.0, 0.0);
+	const double g_clean = grip_at(px, pz);
+	seed_strip(1.0, 0.0);
+	const double g_rubber = grip_at(px, pz);
+	seed_strip(0.0, 1.0);
+	const double g_marble = grip_at(px, pz);
+	std::printf("  contact grip at 4 m/s slip: clean %.3f, rubber line %.3f, marbles %.3f\n", g_clean, g_rubber, g_marble);
+	CHECK(std::fabs(g_clean - 1.0) < 1e-6, "clean asphalt grip 1.0: %.3f", g_clean);
+	CHECK(std::fabs(g_rubber - (1.0 + sm.rubber_grip_gain)) < 1e-6, "rubber line adds %.0f%% grip: %.3f", sm.rubber_grip_gain * 100.0, g_rubber);
+	CHECK(std::fabs(g_marble - (1.0 - sm.marble_grip_loss)) < 1e-6, "marbles lose %.0f%% grip: %.3f", sm.marble_grip_loss * 100.0, g_marble);
+
+	auto brake = [&]() {
+		FlatWorld w;
+		CarSpec spec = TestCar();
+		spec.brake_torque = 12000.0;   // strong enough to lock: the tyres' grip sets the stop
+		Vehicle v = Settled(spec, w, 1.0);
+		v.SetGear(0, true);   // neutral: straight-line braking grip only
+		v.SetMotion(Vec3(0, 0, -25.0), Vec3());
+		for (int i = 0; i < 4; ++i) v.SetWheelOmega(i, 25.0 / v.Wheel(i).radius);
+		v.in.brake = 1.0;
+		const double z0 = v.Origin().z;
+		double t = 0.0;
+		double peak_grip = 0.0;
+		while (v.Speed() > 0.5 && t < 10.0) {
+			v.Step(1.0 / 60.0, w);
+			t += 1.0 / 60.0;
+			peak_grip = std::fmax(peak_grip, v.Wheel(0).surface_grip);
+		}
+		(void)peak_grip;
+		return z0 - v.Origin().z;
+	};
+	seed_strip(0.0, 0.0);
+	const double d_clean = brake();
+	seed_strip(1.0, 0.0);
+	const double d_rubber = brake();
+	seed_strip(0.0, 1.0);
+	const double d_marble = brake();
+	std::printf("  braking from 25 m/s: clean %.2f m, rubber line %.2f m, marbles %.2f m\n", d_clean, d_rubber, d_marble);
+	CHECK(d_rubber < d_clean - 0.5, "rubber line stops shorter: %.2f vs %.2f m", d_rubber, d_clean);
+	CHECK(d_marble > d_clean + 0.5, "marbles make it stop longer: %.2f vs %.2f m", d_marble, d_clean);
+
+	// Cornering: the kingpin steering torque (FFB) follows the same grip change.
+	auto corner_ffb = [&](double rubber, double marbles) {
+		ResetRubberField();
+		for (int ix = -60; ix <= 60; ++ix)
+			for (int iz = -90; iz <= 40; ++iz) SetRubberCell(ix, iz, rubber, marbles);
+		FlatWorld w;
+		Vehicle v = Cruiser(KinCar(), w, 18.0, 3);
+		v.in.direct_steer = true;
+		v.in.steer = 0.35;
+		v.in.throttle = 0.3;
+		double peak = 0.0;
+		const double dt = 1.0 / 60.0;
+		for (int i = 0; i < 90; ++i) {
+			v.Step(dt, w);
+			peak = std::fmax(peak, std::fabs(v.SteerTorque()));
+		}
+		return peak;
+	};
+	const double f_clean = corner_ffb(0.0, 0.0);
+	const double f_rubber = corner_ffb(1.0, 0.0);
+	const double f_marble = corner_ffb(0.0, 1.0);
+	std::printf("  cornering column torque: clean %.1f N m, rubber line %.1f N m, marbles %.1f N m\n", f_clean, f_rubber, f_marble);
+	CHECK(f_rubber > f_clean * 1.02, "rubber line raises the FFB torque: %.1f vs %.1f N m", f_rubber, f_clean);
+	CHECK(f_marble < f_clean * 0.95, "marbles lower the FFB torque: %.1f vs %.1f N m", f_marble, f_clean);
+
+	// The legacy flat model ignores the rubber layer, as before.
+	{
+		SurfaceModel m = GetSurfaceModel();
+		m.legacy_flat = true;
+		SetSurfaceModel(m);
+		seed_strip(1.0, 0.0);
+		CHECK(std::fabs(grip_at(px, pz) - 1.0) < 1e-9, "legacy flat ignores rubber: %.3f", grip_at(px, pz));
+		ResetSurfaceModel();
+	}
+	ResetRubberField();
+	ResetSurfaceModel();
+}
+
+void TestRubberIni() {
+	const char* path = "drift_rubber_test.ini";
+	{
+		std::ofstream f(path);
+		f << "[DriftSurface]\nRubberGrip=0.12\nMarbleGrip=0.40\nRubberRate=0.20\nRubberRefSlip=6.0\nRubberSlipMin=0.3\n"
+		     "RubberLoadRef=2000\nMarbleRate=0.50\nMarbleSlipMin=0.9\nMarbleClear=2.5\n";
+	}
+	std::string err;
+	CHECK(LoadSurfaceIni(path, &err), "load rubber ini: %s", err.c_str());
+	const SurfaceModel& m = GetSurfaceModel();
+	CHECK(std::fabs(m.rubber_grip_gain - 0.12) < 1e-9 && std::fabs(m.marble_grip_loss - 0.40) < 1e-9, "ini gains: %.2f / %.2f",
+	      m.rubber_grip_gain, m.marble_grip_loss);
+	CHECK(std::fabs(m.rubber_rate - 0.20) < 1e-9 && std::fabs(m.rubber_ref_slip - 6.0) < 1e-9 && std::fabs(m.rubber_slip_min - 0.3) < 1e-9,
+	      "ini rubber rates: %.2f %.2f %.2f", m.rubber_rate, m.rubber_ref_slip, m.rubber_slip_min);
+	CHECK(std::fabs(m.marble_rate - 0.50) < 1e-9 && std::fabs(m.marble_slip_min - 0.9) < 1e-9 && std::fabs(m.marble_clear_rate - 2.5) < 1e-9,
+	      "ini marble rates: %.2f %.2f %.2f", m.marble_rate, m.marble_slip_min, m.marble_clear_rate);
+	std::remove(path);
+	ResetSurfaceModel();
 }
 
 void TestCoarseAsphaltSpeed() {
@@ -1787,6 +1978,9 @@ int main() {
 		{"surface one tyre paint", TestSurfaceOneTirePaint},
 		{"surface one tyre dust drag", TestSurfaceOneTireDustDrag},
 		{"surface rough paving keeps grip", TestRoughPavingKeepsGrip},
+		{"rubber builds from sliding", TestRubberBuildsFromSliding},
+		{"rubber line vs marbles", TestRubberLineVsMarbles},
+		{"rubber ini", TestRubberIni},
 		{"external contact sample FFB", TestExternalContactSampleFfb},
 		{"kerb kick", TestKerbKick},
 		{"seam kick", TestSeamKick},
@@ -1797,6 +1991,8 @@ int main() {
 		{"AC engine data", TestAcEngineData},
 	};
 	for (const T& t : tests) {
+		ResetSurfaceModel();
+		ResetRubberField();
 		const int before = g_failed;
 		t.fn();
 		std::printf("%s %s\n", g_failed == before ? "ok  " : "FAIL", t.name);

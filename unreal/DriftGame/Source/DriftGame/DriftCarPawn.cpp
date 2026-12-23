@@ -22,6 +22,7 @@
 #include "InputMappingContext.h"
 #include "InputModifiers.h"
 #include "Materials/MaterialInstanceDynamic.h"
+#include "DriftRubberMap.h"
 #include "Misc/ConfigCacheIni.h"
 #include "Misc/FileHelper.h"
 #include "Misc/Paths.h"
@@ -171,6 +172,10 @@ void ADriftCarPawn::StartLocal()
 		}
 		ResetCar(SpawnAt, SpawnAtYaw);
 	}
+	// Racing-line rubber and marbles start clean each time a level is started, then persist while driving.
+	drift::ResetRubberField();
+	RubberMap = NewObject<UDriftRubberMap>(this);
+	RubberMap->Initialize(GetWorld());
 	if (EngineSound)
 	{
 		EngineSound->StartSound(true);
@@ -211,6 +216,7 @@ void ADriftCarPawn::EndPlay(const EEndPlayReason::Type Reason)
 {
 	Wheel.reset();   // stops the helper: the wheel goes limp
 	Telemetry.reset();
+	RubberMap = nullptr;
 	Super::EndPlay(Reason);
 }
 
@@ -684,10 +690,16 @@ void ADriftCarPawn::Tick(float DeltaSeconds)
 		NextPhysicsLog = FPlatformTime::Seconds() + 1.0;
 		const drift::Vec3 O = Vehicle->Origin();
 		const drift::TireState& Rl = Vehicle->Wheel(2).ts;
-		UE_LOG(LogDrift, Log, TEXT("[phys %s %.2f ms dt %.3f] origin (%.2f %.2f %.2f) %.1f km/h gear %d rpm %.0f drift %.1f wheels on road %d ffb %+.2f (%.1f N m) fz %.0f %.0f %.0f %.0f | RL tread %.0f C carcass %.0f C %.1f psi camber FL %.1f"),
+		const drift::SurfaceContact& Fl = Vehicle->Wheel(0).contact_sample;
+		const drift::RubberFieldStats RS = drift::GetRubberFieldStats();
+		const drift::SurfaceModel& SM = drift::GetSurfaceModel();
+		const double LineMul = 1.0 + SM.rubber_grip_gain * RS.max_rubber;
+		const double MarbleMul = 1.0 - SM.marble_grip_loss * RS.max_marbles;
+		UE_LOG(LogDrift, Log, TEXT("[phys %s %.2f ms dt %.3f] origin (%.2f %.2f %.2f) %.1f km/h gear %d rpm %.0f drift %.1f wheels on road %d ffb %+.2f (%.1f N m) fz %.0f %.0f %.0f %.0f | RL tread %.0f C carcass %.0f C %.1f psi camber FL %.1f | FL rubber %.2f marbles %.2f grip %.3f | field %d cells, line rubber %.2f (grip x%.3f), marbles %.2f (grip x%.3f)"),
 			*GetPhysicsName(), GetPhysicsMs(), DeltaSeconds, O.x, O.y, O.z, Vehicle->Speed() * 3.6, Vehicle->Gear(), Vehicle->Rpm(), Vehicle->DriftAngleDeg(),
 			Vehicle->OnRoadWheels(), Vehicle->FfbForce(), Vehicle->SteerTorque(), Vehicle->Wheel(0).fz, Vehicle->Wheel(1).fz, Vehicle->Wheel(2).fz, Vehicle->Wheel(3).fz,
-			Rl.surface_t, Rl.carcass, Rl.pressure, Vehicle->Wheel(0).camber * 57.2958);
+			Rl.surface_t, Rl.carcass, Rl.pressure, Vehicle->Wheel(0).camber * 57.2958, Fl.rubber, Fl.marbles, Vehicle->Wheel(0).surface_grip,
+			static_cast<int32>(RS.cells), RS.max_rubber, LineMul, RS.max_marbles, MarbleMul);
 	}
 	if (Chrono)
 	{
@@ -716,6 +728,10 @@ void ADriftCarPawn::Tick(float DeltaSeconds)
 		LineSpeed = LineDistance < 40.0 ? Line.SpeedAt(LineIndex) : -1.f;
 	}
 	SyncVisuals(DeltaSeconds);
+	if (RubberMap)
+	{
+		RubberMap->Update();
+	}
 	if (EngineSound)
 	{
 		EngineSound->SetParams(FDriftAudioParams::FromVehicle(*Vehicle));

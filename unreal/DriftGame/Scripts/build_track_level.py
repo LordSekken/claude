@@ -15,6 +15,7 @@ import json
 import math
 import os
 import re
+import struct
 import sys
 import urllib.request
 
@@ -126,12 +127,40 @@ def import_texture(path, dest, normal=False, linear=False, force=False):
 
 def new_material(name):
     path = MAT_DIR + "/" + name
+    mat = None
     if eal.does_asset_exist(path):
-        eal.delete_asset(path)
-    mat = asset_tools.create_asset(name, MAT_DIR, unreal.Material, unreal.MaterialFactoryNew())
+        # Edit the existing asset in place when the editor can clear its graph, so level actors that
+        # already reference it keep their material instead of losing the link.
+        mat = eal.load_asset(path)
+        if mat is not None and hasattr(mel, "delete_all_material_expressions"):
+            mel.delete_all_material_expressions(mat)
+        else:
+            mat = None
+            eal.delete_asset(path)
+    if mat is None:
+        mat = asset_tools.create_asset(name, MAT_DIR, unreal.Material, unreal.MaterialFactoryNew())
     # SM6 turns Nanite on; without the flag a packaged game renders these wrong.
     mat.set_editor_property("used_with_nanite", True)
     return mat
+
+
+def rubber_default_texture():
+    """Tiny black linear mask texture as the default for the runtime road rubber overlay (R rubber, G marbles)."""
+    folder = os.path.join(TEX_CACHE, "rubber_map")
+    os.makedirs(folder, exist_ok=True)
+    path = os.path.join(folder, "T_rubber_map_default.bmp")
+    if not os.path.exists(path):
+        size = 16
+        pix = b"\x00" * (size * size * 3)
+        hdr = struct.pack("<2sIHHI", b"BM", 54 + len(pix), 0, 0, 54)
+        hdr += struct.pack("<IiiHHIIiiII", 40, size, size, 1, 24, 0, len(pix), 2835, 2835, 0, 0)
+        with open(path, "wb") as f:
+            f.write(hdr + pix)
+    dest = MAT_DIR + "/Textures"
+    existing = dest + "/T_rubber_map_default"
+    if eal.does_asset_exist(existing):
+        return eal.load_asset(existing)
+    return import_texture(path, dest, linear=True)
 
 
 def surface_material(surf):
@@ -221,6 +250,68 @@ def surface_material(surf):
         link(shaded, "", tn, "A")
         link(c, "", tn, "B")
         out_color = tn
+    # Road rubber overlay (asphalt only): R = embedded racing-line rubber (darker, glossier), G = loose
+    # off-line marbles (lighter scatter, rougher). The texture is uploaded at runtime by DriftRubberMap from
+    # DriftCore's rubber field; UVs map Unreal world XY onto the level's road bounds.
+    rubber_sample = None
+    if surf == "asphalt":
+        masks = E.MaterialSamplerType.SAMPLERTYPE_MASKS
+        xy = node(E.MaterialExpressionComponentMask, -1700, 900)
+        xy.set_editor_property("r", True)
+        xy.set_editor_property("g", True)
+        xy.set_editor_property("b", False)
+        xy.set_editor_property("a", False)
+        link(wp, "", xy, "")
+        org = node(E.MaterialExpressionVectorParameter, -1900, 1100)
+        org.set_editor_property("parameter_name", "RubberOrigin")
+        org.set_editor_property("default_value", unreal.LinearColor(0.0, 0.0, 0.0, 1.0))
+        org_m = node(E.MaterialExpressionComponentMask, -1700, 1100)
+        org_m.set_editor_property("r", True)
+        org_m.set_editor_property("g", True)
+        org_m.set_editor_property("b", False)
+        org_m.set_editor_property("a", False)
+        link(org, "", org_m, "")
+        ext = node(E.MaterialExpressionVectorParameter, -1900, 1300)
+        ext.set_editor_property("parameter_name", "RubberExtent")
+        ext.set_editor_property("default_value", unreal.LinearColor(100000.0, 100000.0, 1.0, 1.0))
+        ext_m = node(E.MaterialExpressionComponentMask, -1700, 1300)
+        ext_m.set_editor_property("r", True)
+        ext_m.set_editor_property("g", True)
+        ext_m.set_editor_property("b", False)
+        ext_m.set_editor_property("a", False)
+        link(ext, "", ext_m, "")
+        sub = node(E.MaterialExpressionSubtract, -1500, 1100)
+        link(xy, "", sub, "A")
+        link(org_m, "", sub, "B")
+        div = node(E.MaterialExpressionDivide, -1350, 1100)
+        link(sub, "", div, "A")
+        link(ext_m, "", div, "B")
+        rubber_sample = node(E.MaterialExpressionTextureSampleParameter2D, -1000, 1000)
+        rubber_sample.set_editor_property("parameter_name", "RubberMap")
+        rubber_sample.set_editor_property("texture", rubber_default_texture())
+        rubber_sample.set_editor_property("sampler_type", masks)
+        link(div, "", rubber_sample, "UVs")
+        # Albedo: darken the rubbered line up to 22 %, add a light scatter where marbles lie.
+        r_dark = node(E.MaterialExpressionMultiply, -650, 1000)
+        r_dark.set_editor_property("const_b", 0.22)
+        link(rubber_sample, "R", r_dark, "A")
+        r_keep = node(E.MaterialExpressionSubtract, -500, 1000)
+        r_keep.set_editor_property("const_a", 1.0)
+        link(r_dark, "", r_keep, "B")
+        dark = node(E.MaterialExpressionMultiply, -350, -500)
+        link(out_color, "", dark, "A")
+        link(r_keep, "", dark, "B")
+        m_col = node(E.MaterialExpressionConstant3Vector, -650, 1200)
+        m_col.set_editor_property("constant", unreal.LinearColor(0.90, 0.88, 0.82, 1.0))
+        m_mul = node(E.MaterialExpressionMultiply, -500, 1200)
+        link(m_col, "", m_mul, "A")
+        link(rubber_sample, "G", m_mul, "B")
+        m_amt = node(E.MaterialExpressionMultiply, -350, 1200)
+        m_amt.set_editor_property("const_b", 0.06)
+        link(m_mul, "", m_amt, "A")
+        out_color = node(E.MaterialExpressionAdd, -200, -500)
+        link(dark, "", out_color, "A")
+        link(m_amt, "", out_color, "B")
     mel.connect_material_property(out_color, "", unreal.MaterialProperty.MP_BASE_COLOR)
     normal = E.MaterialSamplerType.SAMPLERTYPE_NORMAL
     nrm = near_far(sample(n, uv_detail, 0, normal), sample(n, uv_base, 150, normal), "RGB", 75)
@@ -241,7 +332,28 @@ def surface_material(surf):
     link(rb, "", rmul, "B")
     rsat = node(E.MaterialExpressionSaturate, -350, 480)
     link(rmul, "", rsat, "")
-    mel.connect_material_property(rsat, "", unreal.MaterialProperty.MP_ROUGHNESS)
+    if rubber_sample is not None:
+        # Roughness: rubbered line is glossier (times 1 - 0.25 R), marbles are rougher (+ 0.20 G).
+        rg = node(E.MaterialExpressionMultiply, -650, 1400)
+        rg.set_editor_property("const_b", 0.25)
+        link(rubber_sample, "R", rg, "A")
+        rk = node(E.MaterialExpressionSubtract, -500, 1400)
+        rk.set_editor_property("const_a", 1.0)
+        link(rg, "", rk, "B")
+        r_darkness = node(E.MaterialExpressionMultiply, -300, 500)
+        link(rsat, "", r_darkness, "A")
+        link(rk, "", r_darkness, "B")
+        mg = node(E.MaterialExpressionMultiply, -500, 1600)
+        mg.set_editor_property("const_b", 0.20)
+        link(rubber_sample, "G", mg, "A")
+        r_add = node(E.MaterialExpressionAdd, -150, 600)
+        link(r_darkness, "", r_add, "A")
+        link(mg, "", r_add, "B")
+        r_out = node(E.MaterialExpressionSaturate, -20, 600)
+        link(r_add, "", r_out, "")
+        mel.connect_material_property(r_out, "", unreal.MaterialProperty.MP_ROUGHNESS)
+    else:
+        mel.connect_material_property(rsat, "", unreal.MaterialProperty.MP_ROUGHNESS)
     mel.recompile_material(mat)
     eal.save_loaded_asset(mat)
     return mat
@@ -550,6 +662,11 @@ def build(folder):
 
 def main():
     args = [a for a in sys.argv[1:] if a.strip()]
+    if args and args[0] == "--road-material":
+        # Only rebuild the world-projected asphalt/road material (keeps the levels, updates M_Asphalt in place).
+        mat = surface_material("asphalt")
+        log("road material rebuilt: %s" % (mat.get_path_name() if mat else "failed"))
+        return
     if args and args[0] == "--fix-materials":
         # Only repair an already-imported AC track's materials (no re-import): --fix-materials <track id>
         for track_id in args[1:]:

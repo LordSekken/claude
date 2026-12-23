@@ -6,10 +6,12 @@
 
 #include <cctype>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <string>
+#include <unordered_map>
 
 namespace drift {
 
@@ -202,7 +204,155 @@ double SurfaceContactGrip(const SurfaceContact& c, double v_slide) {
 		sum += w;
 		grip += w * SurfaceFriction(static_cast<Surface>(i), v_slide);
 	}
-	return sum > 1e-12 ? grip / sum : SurfaceFriction(Surface::Asphalt, v_slide);
+	double g = sum > 1e-12 ? grip / sum : SurfaceFriction(Surface::Asphalt, v_slide);
+	// Rubber layer on the footprint: the embedded rubber film (racing line) adds grip, loose marbles
+	// (off the line) take grip away. Same blended contact values as the surface curves, so it scales
+	// with the footprint and with the slip through the tyre force -> kingpin FFB chain.
+	if (!g_model.legacy_flat) {
+		g *= 1.0 + g_model.rubber_grip_gain * c.rubber - g_model.marble_grip_loss * c.marbles;
+		if (g < 0.05) g = 0.05;
+	}
+	return g;
+}
+
+// --- Racing-line rubber and off-line marbles ---------------------------------
+namespace {
+
+struct RubberCell {
+	float rubber = 0.0f;
+	float marbles = 0.0f;
+};
+
+struct RubberGrid {
+	std::unordered_map<uint64_t, RubberCell> cells;
+	unsigned long long version = 0;
+};
+
+RubberGrid g_rubber;
+
+uint64_t CellKey(int ix, int iz) {
+	return (static_cast<uint64_t>(static_cast<uint32_t>(ix)) << 32) | static_cast<uint32_t>(iz);
+}
+
+// Bilinear cell lookup: fx/fz are cell indices with cell centres on whole numbers.
+struct CellWeights {
+	int ix = 0, iz = 0;
+	double tx = 0.0, tz = 0.0;
+};
+CellWeights WeightsAt(double x, double z) {
+	const double fx = x / kRubberCellSize - 0.5;
+	const double fz = z / kRubberCellSize - 0.5;
+	const double ffx = std::floor(fx), ffz = std::floor(fz);
+	CellWeights w;
+	w.ix = static_cast<int>(ffx);
+	w.iz = static_cast<int>(ffz);
+	w.tx = fx - ffx;
+	w.tz = fz - ffz;
+	return w;
+}
+
+template <typename Fn>
+void ForEachWeight(const Vec3& p, Fn fn) {
+	const CellWeights w = WeightsAt(p.x, p.z);
+	fn(w.ix, w.iz, (1.0 - w.tx) * (1.0 - w.tz));
+	fn(w.ix + 1, w.iz, w.tx * (1.0 - w.tz));
+	fn(w.ix, w.iz + 1, (1.0 - w.tx) * w.tz);
+	fn(w.ix + 1, w.iz + 1, w.tx * w.tz);
+}
+
+double SampleField(const Vec3& p, bool marbles) {
+	double v = 0.0;
+	ForEachWeight(p, [&](int ix, int iz, double wt) {
+		if (wt <= 0.0) return;
+		auto it = g_rubber.cells.find(CellKey(ix, iz));
+		if (it == g_rubber.cells.end()) return;
+		v += wt * (marbles ? it->second.marbles : it->second.rubber);
+	});
+	return v;
+}
+
+}  // namespace
+
+double RubberAt(const Vec3& p) { return SampleField(p, false); }
+double MarblesAt(const Vec3& p) { return SampleField(p, true); }
+
+void AddRubber(const Vec3& p, double amount) {
+	if (amount <= 0.0) return;
+	ForEachWeight(p, [&](int ix, int iz, double wt) {
+		if (wt <= 0.0) return;
+		RubberCell& c = g_rubber.cells[CellKey(ix, iz)];
+		c.rubber = static_cast<float>(std::fmin(1.0, c.rubber + amount * wt));
+	});
+	++g_rubber.version;
+}
+
+void AddMarbles(const Vec3& p, double amount) {
+	if (amount <= 0.0) return;
+	ForEachWeight(p, [&](int ix, int iz, double wt) {
+		if (wt <= 0.0) return;
+		RubberCell& c = g_rubber.cells[CellKey(ix, iz)];
+		c.marbles = static_cast<float>(std::fmin(1.0, c.marbles + amount * wt));
+	});
+	++g_rubber.version;
+}
+
+void SweepMarbles(const Vec3& p, double amount) {
+	if (amount <= 0.0) return;
+	bool changed = false;
+	ForEachWeight(p, [&](int ix, int iz, double wt) {
+		if (wt <= 0.0) return;
+		auto it = g_rubber.cells.find(CellKey(ix, iz));
+		if (it == g_rubber.cells.end() || it->second.marbles <= 0.0f) return;
+		const double left = std::fmax(0.0, it->second.marbles - amount * wt);
+		if (left != it->second.marbles) {
+			it->second.marbles = static_cast<float>(left);
+			changed = true;
+		}
+	});
+	if (changed) ++g_rubber.version;
+}
+
+void ResetRubberField() {
+	g_rubber.cells.clear();
+	++g_rubber.version;
+}
+
+unsigned long long RubberFieldVersion() { return g_rubber.version; }
+
+void RubberFieldCells(std::vector<RubberCellSample>& out) {
+	out.clear();
+	out.reserve(g_rubber.cells.size());
+	for (const auto& kv : g_rubber.cells) {
+		const RubberCell& c = kv.second;
+		if (c.rubber <= 0.0f && c.marbles <= 0.0f) continue;
+		RubberCellSample s;
+		s.ix = static_cast<int>(static_cast<int32_t>(kv.first >> 32));
+		s.iz = static_cast<int>(static_cast<int32_t>(kv.first & 0xffffffffu));
+		s.rubber = c.rubber;
+		s.marbles = c.marbles;
+		out.push_back(s);
+	}
+}
+
+RubberFieldStats GetRubberFieldStats() {
+	RubberFieldStats st;
+	for (const auto& kv : g_rubber.cells) {
+		const RubberCell& c = kv.second;
+		if (c.rubber <= 0.0f && c.marbles <= 0.0f) continue;
+		++st.cells;
+		st.sum_rubber += c.rubber;
+		st.sum_marbles += c.marbles;
+		st.max_rubber = std::fmax(st.max_rubber, c.rubber);
+		st.max_marbles = std::fmax(st.max_marbles, c.marbles);
+	}
+	return st;
+}
+
+void SetRubberCell(int ix, int iz, double rubber, double marbles) {
+	RubberCell& c = g_rubber.cells[CellKey(ix, iz)];
+	c.rubber = static_cast<float>(std::fmax(0.0, std::fmin(1.0, rubber)));
+	c.marbles = static_cast<float>(std::fmax(0.0, std::fmin(1.0, marbles)));
+	++g_rubber.version;
 }
 
 double SurfaceHeightOffset(Surface s, const Vec3& p) {
@@ -254,6 +404,28 @@ bool LoadSurfaceIni(const char* path, std::string* error) {
 		const std::string val = Trim(line.substr(eq + 1));
 		if (key == "legacyflat") {
 			m.legacy_flat = val == "1" || Lower(val) == "true" || Lower(val) == "yes" || Lower(val) == "on";
+			continue;
+		}
+		// Rubber / marble tuning keys (global, not per surface).
+		double* rubber_field = nullptr;
+		if (key == "rubbergrip") rubber_field = &m.rubber_grip_gain;
+		else if (key == "marblegrip") rubber_field = &m.marble_grip_loss;
+		else if (key == "rubberrate") rubber_field = &m.rubber_rate;
+		else if (key == "rubberrefslip") rubber_field = &m.rubber_ref_slip;
+		else if (key == "rubberslipmin") rubber_field = &m.rubber_slip_min;
+		else if (key == "rubberloadref") rubber_field = &m.rubber_load_ref;
+		else if (key == "marblerate") rubber_field = &m.marble_rate;
+		else if (key == "marbleslipmin") rubber_field = &m.marble_slip_min;
+		else if (key == "marbleclear") rubber_field = &m.marble_clear_rate;
+		if (rubber_field) {
+			char* end = nullptr;
+			const double d = std::strtod(val.c_str(), &end);
+			if (end == val.c_str()) {
+				if (error) *error = "line " + std::to_string(line_no) + ": bad number for " + key;
+				ok = false;
+			} else {
+				*rubber_field = d;
+			}
 			continue;
 		}
 		// <Surface><Field>, e.g. GravelDynamic=1.15

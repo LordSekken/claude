@@ -39,7 +39,9 @@ struct SurfaceSampleInfo {
 	double loose = 0.0;
 };
 // A tyre footprint's blended contact: surface weights across the samples plus the resulting grip,
-// roughness and drag. SurfaceContactGrip() evaluates the grip curve at the current sliding speed.
+// roughness and drag, and the rubber state under the footprint (racing-line rubber film 0..1, loose
+// off-line marbles 0..1). SurfaceContactGrip() evaluates the grip curve at the current sliding speed
+// and applies the rubber / marble grip change.
 struct SurfaceContact {
 	std::array<double, static_cast<int>(Surface::Count)> weights{};
 	double grip = 1.0;
@@ -48,6 +50,8 @@ struct SurfaceContact {
 	double road = 1.0;
 	double kerb = 0.0;
 	double loose = 0.0;
+	double rubber = 0.0;
+	double marbles = 0.0;
 	int dominant = static_cast<int>(Surface::Asphalt);
 };
 // Per-surface friction curve: multiplier on the tyre's peak mu, from static (standing) to dynamic
@@ -69,9 +73,22 @@ struct SurfaceTuning {
 	double seam_amp = 0.0;      // m, expansion-joint groove depth
 	double seam_spacing = 16.0; // m along world Z between joints
 };
+// Racing-line rubber and off-line marbles (rubber layer over hard road surfaces). Sliding tyres lay
+// embedded rubber under the contact patch (more grip); loose rubber clumps (marbles) are thrown to the
+// outside of the slide and cost grip. A rolling tyre sweeps the marbles off its own contact patch, so
+// the driven line stays rubbered and clean while marbles remain off line.
 struct SurfaceModel {
 	bool legacy_flat = false;   // LegacyFlat=1: old flat grip multiplier + drag
 	SurfaceTuning surface[static_cast<int>(Surface::Count)];
+	double rubber_grip_gain = 0.08;   // peak grip bonus at full embedded rubber (racing line)
+	double marble_grip_loss = 0.30;   // peak grip loss at full marble coverage (off line)
+	double rubber_rate = 0.25;        // rubber laid per second of sliding at ref slip and load
+	double rubber_ref_slip = 8.0;     // m/s contact-patch slip at which rubber is laid at rubber_rate
+	double rubber_slip_min = 1.0;     // m/s: below this the tyre rolls and lays no rubber
+	double rubber_load_ref = 2500.0;  // N wheel load reference for deposition
+	double marble_rate = 0.35;        // marble coverage thrown per second of sliding (sum of the throw)
+	double marble_slip_min = 1.5;     // m/s: below this no marbles are thrown
+	double marble_clear_rate = 1.5;   // 1/s: a rolling tyre sweeps loose marbles out of its footprint
 };
 const SurfaceModel& GetSurfaceModel();
 void SetSurfaceModel(const SurfaceModel& m);
@@ -91,6 +108,33 @@ double SurfaceContactGrip(const SurfaceContact& c, double v_slide);
 // Vertical road detail offset (m) of surface s at a world position: authored texture, kerb lift, seams.
 // Deterministic: the same position always gives the same height (no noise).
 double SurfaceHeightOffset(Surface s, const Vec3& world_pos);
+
+// --- Racing-line rubber and off-line marbles ---------------------------------
+// World-space field of rubber state, stored in kRubberCellSize cells on the horizontal (x, z) plane and
+// sampled bilinearly, so the line and the marble scatter are smooth. It persists while driving until
+// ResetRubberField() (called at level start). Rubber builds under sliding tyres and increases grip;
+// marbles are thrown beside the slide, reduce grip, and are swept away by a tyre rolling over them.
+constexpr double kRubberCellSize = 0.75;   // m
+struct RubberCellSample {
+	int ix = 0, iz = 0;   // cell index; centre at ((ix + 0.5) * kRubberCellSize, (iz + 0.5) * kRubberCellSize)
+	float rubber = 0.0f;  // 0..1 embedded rubber film
+	float marbles = 0.0f; // 0..1 loose marble coverage
+};
+struct RubberFieldStats {
+	double max_rubber = 0.0, max_marbles = 0.0;
+	double sum_rubber = 0.0, sum_marbles = 0.0;
+	size_t cells = 0;   // cells with any rubber or marbles
+};
+double RubberAt(const Vec3& p);      // 0..1 embedded rubber at world position p (bilinear)
+double MarblesAt(const Vec3& p);     // 0..1 loose marbles at world position p (bilinear)
+void AddRubber(const Vec3& p, double amount);   // lays rubber, spread bilinearly over the nearby cells
+void AddMarbles(const Vec3& p, double amount);  // adds loose marbles, spread bilinearly
+void SweepMarbles(const Vec3& p, double amount);   // 0..1: removes marbles over the nearby cells
+void ResetRubberField();
+unsigned long long RubberFieldVersion();   // bumps on every change (visual overlay redraws only on change)
+void RubberFieldCells(std::vector<RubberCellSample>& out);   // cells with any rubber or marbles
+RubberFieldStats GetRubberFieldStats();
+void SetRubberCell(int ix, int iz, double rubber, double marbles);   // direct write (tests / tooling)
 
 struct GroundHit {
 	bool hit = false;
