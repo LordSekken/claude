@@ -76,6 +76,17 @@ SurfaceModel DefaultModel() {
 	detail(Surface::Paint, 0.001, 0.35, 0.0, 0.0, 16.0);
 	detail(Surface::Paving, 0.005, 0.07, 0.0, 0.003, 12.0);
 	detail(Surface::Dust, 0.004, 0.28, 0.0, 0.0, 16.0);
+	// DR2 loose-surface degradation (surface_materials.xml, gravel family GLD_): when a track degrades,
+	// the bump amplitude doubles and the wavelength shortens to 0.9 of its fresh value.
+	auto degrade = [&](Surface s, double amp_scale, double wave_scale) {
+		SurfaceTuning& t = m.surface[static_cast<int>(s)];
+		t.bump_amp_degraded_scale = amp_scale;
+		t.bump_wave_degraded_scale = wave_scale;
+	};
+	degrade(Surface::Dirt, 2.0, 0.9);
+	degrade(Surface::Gravel, 2.0, 0.9);
+	degrade(Surface::Sand, 2.0, 0.9);
+	degrade(Surface::Dust, 2.0, 0.9);
 	return m;
 }
 
@@ -130,12 +141,18 @@ SurfaceInfo GetSurfaceInfo(Surface s) {
 	return {t.static_friction, t.drag, t.road};
 }
 
+double Degradation() {
+	const double d = g_model.degradation;
+	return d < 0.0 ? 0.0 : (d > 1.0 ? 1.0 : d);
+}
+
 SurfaceSampleInfo GetSurfaceSample(Surface s) {
 	SurfaceSampleInfo out;
 	const int i = static_cast<int>(s);
 	if (i < 0 || i >= kSurfaceCount) return out;
 	const SurfaceTuning& t = g_model.surface[i];
-	out.roughness = t.bump_amp;
+	const double deg = Degradation();
+	out.roughness = t.bump_amp * (1.0 + (t.bump_amp_degraded_scale - 1.0) * deg);
 	out.road = t.road ? 1.0 : 0.0;
 	out.kerb = s == Surface::Kerb ? 1.0 : 0.0;
 	out.loose = (!t.road && s != Surface::Kerb) ? 1.0 : 0.0;
@@ -359,12 +376,17 @@ double SurfaceHeightOffset(Surface s, const Vec3& p) {
 	const int i = static_cast<int>(s);
 	if (i < 0 || i >= kSurfaceCount) return 0.0;
 	const SurfaceTuning& t = g_model.surface[i];
+	const double deg = Degradation();
+	// Degraded surface: bump amplitude and wavelength scale toward the DR2 degraded values. At
+	// degradation 0 (the default) the amplitude and wavelength are the authored fresh values.
+	const double amp = t.bump_amp * (1.0 + (t.bump_amp_degraded_scale - 1.0) * deg);
+	const double wave = t.bump_wave * (1.0 + (t.bump_wave_degraded_scale - 1.0) * deg);
 	double h = t.raise;
-	if (t.bump_amp > 0.0 && t.bump_wave > 0.0) {
+	if (amp > 0.0 && wave > 1e-4) {
 		// Deterministic texture: three incommensurate sine waves across the road (function of world Z, so
 		// left and right wheels ride the same profile and a straight line stays straight).
-		const double k = 6.283185307179586 / t.bump_wave;
-		h += t.bump_amp * (0.55 * std::sin(k * p.z) + 0.30 * std::sin(k * 1.7 * p.z + 1.3) + 0.15 * std::sin(k * 2.3 * p.z + 2.7));
+		const double k = 6.283185307179586 / wave;
+		h += amp * (0.55 * std::sin(k * p.z) + 0.30 * std::sin(k * 1.7 * p.z + 1.3) + 0.15 * std::sin(k * 2.3 * p.z + 2.7));
 	}
 	if (t.seam_amp > 0.0 && t.seam_spacing > 0.1) {
 		// Narrow groove across world Z every seam_spacing metres (expansion joint): smooth cosine dip.
@@ -417,6 +439,7 @@ bool LoadSurfaceIni(const char* path, std::string* error) {
 		else if (key == "marblerate") rubber_field = &m.marble_rate;
 		else if (key == "marbleslipmin") rubber_field = &m.marble_slip_min;
 		else if (key == "marbleclear") rubber_field = &m.marble_clear_rate;
+		else if (key == "degradation") rubber_field = &m.degradation;
 		if (rubber_field) {
 			char* end = nullptr;
 			const double d = std::strtod(val.c_str(), &end);
@@ -430,7 +453,8 @@ bool LoadSurfaceIni(const char* path, std::string* error) {
 		}
 		// <Surface><Field>, e.g. GravelDynamic=1.15
 		static const char* kFields[] = {"static", "dynamic", "slipspeed", "drag", "road", "legacygrip", "legacydrag",
-		                               "bumpamp", "bumpwave", "raise", "seamamp", "seamspacing"};
+		                               "bumpamp", "bumpwave", "raise", "seamamp", "seamspacing",
+		                               "degradedamp", "degradedwave"};
 		bool applied = false;
 		for (const char* field : kFields) {
 			const std::string f(field);
@@ -459,6 +483,8 @@ bool LoadSurfaceIni(const char* path, std::string* error) {
 				else if (f == "raise") t.raise = d;
 				else if (f == "seamamp") t.seam_amp = d;
 				else if (f == "seamspacing") t.seam_spacing = d;
+				else if (f == "degradedamp") t.bump_amp_degraded_scale = d;
+				else if (f == "degradedwave") t.bump_wave_degraded_scale = d;
 			}
 			applied = true;
 			break;

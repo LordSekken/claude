@@ -1035,6 +1035,55 @@ void TestSurfaceIni() {
 	ResetSurfaceModel();
 }
 
+void TestSurfaceDegradation() {
+	// DR2 degraded-surface scaling (surface materials bumpsmagnitude/wavelength_degraded_scale): at
+	// degradation 1 the loose gravel family doubles its bump amplitude and shortens the wavelength to
+	// 0.9. Grip, drag and hard surfaces do not change; degradation 0 is the fresh surface.
+	ResetSurfaceModel();
+	const SurfaceModel fresh_model = GetSurfaceModel();
+	CHECK(fresh_model.degradation == 0.0, "degradation off by default: %g", fresh_model.degradation);
+	const SurfaceSampleInfo fresh = GetSurfaceSample(Surface::Gravel);
+	const double grip0 = SurfaceContactGrip(MakeSurfaceContact(Surface::Gravel), 4.0);
+	const Vec3 p(0.0, 0.0, 3.7);
+	const double h0 = SurfaceHeightOffset(Surface::Gravel, p);
+	SurfaceModel m = fresh_model;
+	m.degradation = 1.0;
+	SetSurfaceModel(m);
+	const SurfaceSampleInfo worn = GetSurfaceSample(Surface::Gravel);
+	CHECK(std::fabs(worn.roughness - fresh.roughness * 2.0) < 1e-12, "degraded gravel roughness x2: %.4f -> %.4f", fresh.roughness,
+	      worn.roughness);
+	const SurfaceTuning& t = GetSurfaceModel().surface[static_cast<int>(Surface::Gravel)];
+	const double amp = t.bump_amp * 2.0, wave = t.bump_wave * 0.9;
+	const double k = 6.283185307179586 / wave;
+	const double expect = amp * (0.55 * std::sin(k * p.z) + 0.30 * std::sin(k * 1.7 * p.z + 1.3) + 0.15 * std::sin(k * 2.3 * p.z + 2.7));
+	const double h1 = SurfaceHeightOffset(Surface::Gravel, p);
+	CHECK(std::fabs(h1 - expect) < 1e-9, "degraded height uses amp x2 and wave x0.9: %.6f vs %.6f (fresh %.6f)", h1, expect, h0);
+	CHECK(std::fabs(h1 - h0) > 1e-6, "degraded height differs from fresh: %.6f vs %.6f", h1, h0);
+	CHECK(GetSurfaceSample(Surface::Asphalt).roughness == fresh_model.surface[static_cast<int>(Surface::Asphalt)].bump_amp,
+	      "asphalt roughness unchanged by degradation");
+	CHECK(SurfaceContactGrip(MakeSurfaceContact(Surface::Gravel), 4.0) == grip0, "degradation keeps gravel grip: %g",
+	      SurfaceContactGrip(MakeSurfaceContact(Surface::Gravel), 4.0));
+	// Halfway: the scales interpolate linearly.
+	m.degradation = 0.5;
+	SetSurfaceModel(m);
+	CHECK(std::fabs(GetSurfaceSample(Surface::Gravel).roughness - fresh.roughness * 1.5) < 1e-12, "half degradation: roughness x1.5 %g",
+	      GetSurfaceSample(Surface::Gravel).roughness);
+	// INI keys: Degradation (global) and <Surface>DegradedAmp / <Surface>DegradedWave.
+	ResetSurfaceModel();
+	const char* path = "drift_surface_deg_test.ini";
+	{
+		std::ofstream f(path);
+		f << "[Other]\nDegradation=0.9\n[DriftSurface]\nDegradation=0.5\nGravelDegradedAmp=3.0\nGravelDegradedWave=0.8\n";
+	}
+	std::string err;
+	CHECK(LoadSurfaceIni(path, &err), "load degrade ini: %s", err.c_str());
+	std::remove(path);
+	CHECK(std::fabs(GetSurfaceModel().degradation - 0.5) < 1e-9, "ini degradation %g", GetSurfaceModel().degradation);
+	CHECK(std::fabs(GetSurfaceSample(Surface::Gravel).roughness - fresh.roughness * 2.0) < 1e-9,
+	      "ini gravel degraded amp 3.0 at 0.5: %.4f", GetSurfaceSample(Surface::Gravel).roughness);
+	ResetSurfaceModel();
+}
+
 void TestSurfaceGravelDrift() {
 	// On gravel, sliding raises the surface grip above its standing value, and a drift at the same
 	// entry speed lasts longer than on asphalt. No rollover on either.
@@ -2168,6 +2217,7 @@ int main() {
 		{"surface asphalt unchanged", TestSurfaceAsphaltUnchanged},
 		{"surface curves", TestSurfaceCurves},
 		{"surface ini", TestSurfaceIni},
+		{"surface degradation", TestSurfaceDegradation},
 		{"surface gravel drift", TestSurfaceGravelDrift},
 		{"surface footprint edge blend", TestSurfaceFootprintEdge},
 		{"surface one tyre paint", TestSurfaceOneTirePaint},

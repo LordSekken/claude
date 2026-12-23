@@ -72,6 +72,12 @@ struct SurfaceTuning {
 	double raise = 0.0;         // m, surface lift (kerb)
 	double seam_amp = 0.0;      // m, expansion-joint groove depth
 	double seam_spacing = 16.0; // m along world Z between joints
+	// Degraded-surface scales (DR2 surface materials: bumpsmagnitude_degraded_scale and
+	// bumpswavelength_degraded_scale). At degradation 1 the bump amplitude and wavelength are
+	// multiplied by these. 1.0 = no change. Loose surfaces get rougher and shorter-waved when
+	// a track degrades (DR2 gravel family: amplitude x2.0, wavelength x0.9).
+	double bump_amp_degraded_scale = 1.0;
+	double bump_wave_degraded_scale = 1.0;
 };
 // Racing-line rubber and off-line marbles (rubber layer over hard road surfaces). Sliding tyres lay
 // embedded rubber under the contact patch (more grip); loose rubber clumps (marbles) are thrown to the
@@ -79,6 +85,9 @@ struct SurfaceTuning {
 // the driven line stays rubbered and clean while marbles remain off line.
 struct SurfaceModel {
 	bool legacy_flat = false;   // LegacyFlat=1: old flat grip multiplier + drag
+	// Track surface degradation 0..1 (DR2 surface_degradation_level): 0 = fresh surface, 1 = fully
+	// degraded. Only scales the bump texture (amplitude/wavelength), never the grip. 0 by default.
+	double degradation = 0.0;
 	SurfaceTuning surface[static_cast<int>(Surface::Count)];
 	double rubber_grip_gain = 0.08;   // peak grip bonus at full embedded rubber (racing line)
 	double marble_grip_loss = 0.30;   // peak grip loss at full marble coverage (off line)
