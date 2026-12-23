@@ -210,7 +210,12 @@ approximation of that. Worth taking:
   and no whole-force fade).
 - DR2 surface effects are class-based (`Skid`, `Suspension`, `Collision`, `CattleGrid`,
   `ffb_surface` gain) with no AC-style measured formula; no constants map 1:1 to our surface
-  model.
+  model. Pass 4 found one direct surface link: the vibration effect updates `FUN_14095b330`
+  (driven by `FUN_1409a7e40`, two 4-float channels) and `FUN_140a5ae00` read the surface
+  bump magnitude and wavelength per wheel (`FUN_140733cb0` / `FUN_140733d00`, with the
+  degradation blend `g = FUN_140753a70(FUN_140753a30())`) and turn them into vibration
+  amplitude and phase (`speed / wavelength * 2*pi * dt`). So in DR2 the XML bumps change the
+  FFB vibration, not the physics contact height (details in `docs/dr2-road-feel.md` 13.3).
 
 ## Changes made in DriftCore
 

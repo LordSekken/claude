@@ -258,26 +258,30 @@ Key strings near the material parser: `bumpsmagnitude 0x141400cc0`, `bumpswavele
   (`FUN_140db6e50` -> `FUN_1409bd0e0`). The wheel step per-wheel block (`phys+0x3018`, see
   section 1) does **not** hold these fields: it is the surface-condition block (mud / water /
   dust / wear), filled by `FUN_140744c10` from the surface state object, not from MECHANICS.
-  No reader of the MECHANICS bump fields in the wheel force path was found, so where
-  `bumpsmagnitude` / `bumpswavelength` and the `*_degraded_scale` fields become a contact force
-  or suspension displacement is still **not proven**.
+  Pass 4 found the readers: bump magnitude and wavelength feed the FFB vibration effects
+  (`FUN_14095b330`, `FUN_140a5ae00`), and `depth` shifts the visual wheel contact point
+  (`FUN_14044c130`, `FUN_1404bee10`). The wheel contact height in the step is set from the
+  raycast hit and suspension geometry only (no bump term). See section 13.3.
 - Degraded surface: the fields `bumpswavelength_degraded_scale`,
   `bumpsmagnitude_degraded_scale` and `depth_degraded_scale` exist per material. For the entire
   gravel family (`GLD_`, and every dirt/sand/mud material that inherits it) they are 2.0
   (amplitude doubles), 0.9 (wavelength shortens) and 0.95 (depth). The track file
   `surface_deg.xml` and the profile/race fields `surface_degradation_level` and
   `surface_degradation_enabled` exist (`FUN_1404e9030`, `FUN_1404e6d90` are save/telemetry
-  serializers, not physics). Where these scales are applied to a wheel is still **not
-  proven** (see the bump bullet above).
+  serializers, not physics). Pass 4 proved where the scales are applied: `FUN_140733cb0`
+  (bump magnitude), `FUN_140733d00` (wavelength) and `FUN_140733d50` (depth) compute
+  `(g * (degraded_scale - 1) + 1) * base` with `g = clamp(FUN_140753a70(FUN_140753a30()), 0, 1)`
+  (global degradation 0..1). See section 13.3.
 - Other surface-related strings found: `surfaceMoisture` `0x1412a2dd0`,
   `surfaceWaterAmount` `0x1412a2de0` (in `FUN_1406bec30`), `surfaceSwitch`, `surfaceWeight`,
   `surfaceScalar`, `surfaceStoneDuration` around `0x1413b1960` (in `FUN_140b070b0`, effect /
   audio side), `bump_likelihood 0x1413a3db8`.
 - Slowdown: minimum and maximum speed fields exist per material (20 and 40), with the magnitude
-  in MECHANICS `+0x28`. They are parsed as plain floats (`FUN_140da3430`), default 0. No
-  reader of `+0x28` / `+0x2c` / `+0x30` in the wheel force step or the friction solver was
-  found. The speed ramp inside the friction solver (`param_1[4..8]`) is a grip ramp over
-  speed, not a speed limiter. So the slowdown magnitude and its consumer are **not proven**.
+  in MECHANICS `+0x28`. They are parsed as plain floats (`FUN_140da3430`), default 0. Pass 4
+  proved the reader: `FUN_1407500b0` (called each step from `FUN_14074b8f0`) reads `+0x28`,
+  `+0x2c`, `+0x30` per wheel and `FUN_14074f700` adds a force `-slowdown * clamp((|v| - min) /
+  (max - min), 0, 1) * mass * v_hat` at the wheel contact point. See section 13.4. The speed
+  ramp inside the friction solver (`param_1[4..8]`) is a separate grip ramp over speed.
 
 ## 5. Rubber and marbles
 
@@ -420,19 +424,28 @@ to it and has about 14 call sites with different selector numbers, so "setup cha
 misread. The wheel tyre-model parameters are packed at `wheel+0x324..+0x358` and are picked by
 an id from the physics-mesh surface interface, not by the XML record. Details in section 12.
 
-Status of the four items after pass 3:
+Status of the four items after pass 4 (details in section 13):
 
-1. `bumpsmagnitude`, `bumpswavelength`, `*_degraded_scale`: parsed into the XML material
-   record; no reader in the wheel, contact, suspension, solver or condition-block code was
-   found. The surface data used by the wheel step comes from the physics-world surface
-   interface (friction and a selection id), not from the XML record. Consumer still not proven
-   (possible place: render, audio or effect-side code).
-2. MATERIAL -> compound -> solver slot: the slot part is proven (section 12, table). The
-   material part is not: the surface interface returns an id and the controller fills the
-   block, but the map from an XML material field to that id is not proven.
-3. `slowdown` (`+0x28`) and its speed ramp fields: no reader found in physics; 101 records
-   carry 20/40 and 11 carry 0/0, but no code applies a slowdown. Unproven.
-4. `wear` fields (`+0x18..+0x20`): parsed, default 0; no reader found. Unproven.
+1. `bumpsmagnitude`, `bumpswavelength`, `*_degraded_scale`: **resolved**. The interface
+   resolves the hit to the MATERIAL record's MECHANICS block. `FUN_140733cb0` / `FUN_140733d00`
+   (with `FUN_140753a30/70` degradation) give bump magnitude and wavelength; they feed the FFB
+   vibration effects `FUN_14095b330` / `FUN_140a5ae00` (amplitude and phase) and the wheel
+   presentation update `FUN_140b82700` / `FUN_140da3720`. `FUN_140733d50` (depth) feeds the
+   contact/visual wheel offset. No bump term in the physics contact height: DR2 contact height
+   comes from the collision mesh raycasts.
+2. MATERIAL -> compound -> solver slot: **resolved at the field level**. The selection id is
+   `MECHANICS.tyre_code` (`+0x24`, 4 chars) read from the interface handle; `FUN_140741f10`
+   passes it to the tyre controller (`car+0xc08` vtable `+0x68`) together with condition value
+   (normaliser selector 9, per-wheel damage byte) and unpacks the 33-int blob. The segment
+   `tyre_code` -> parameters stays inside the encrypted `tyre_compounds.tmep` data (not
+   decoded), but the slot map (section 12.3) is complete.
+3. `slowdown` (`+0x28`) and its speed ramp (`+0x2c`, `+0x30`): **resolved**. `FUN_1407500b0`
+   reads them per wheel; `FUN_14074f700` applies a velocity-opposing force at the contact
+   point: `strength = clamp((|v| - min) / (max - min), 0, 1) * slowdown`, `F = -strength * mass
+   * v_hat`.
+4. Fields `+0x18..+0x20`: **dead**. `FUN_140da3430` reads only the seven MECHANICS keys and
+   the three SURFACE_SLOWDOWN keys; no key writes `+0x18..+0x20`, and no reader exists (every
+   reader of the MECHANICS block was checked). They only carry a parent copy (default 0).
 
 None of these blocks the items implemented above: the degraded scales, the bump values and
 the static-to-dynamic relation are read directly from DR2's data file and loader code.
@@ -622,9 +635,12 @@ New DR2 findings (same private decomp, no game run):
     three handles are kept at `wheel+0xb8..+0xc8`.
   - `FUN_1407307f0` stores the active handle at `wheel+0xb0` and calls the interface to get a
     small id (`out int[2]`, `0` when the handle is null).
-  - `vtable+8(handle)` returns a runtime surface-def pointer: 4 floats copied to
-    `wheel+0x2a4..+0x2b0`, `+0x10`/`+0x14` used by `FUN_140733d50` for a friction value
-    (stored at `wheel+0x290`), `+0x20` gives the surface id used by `FUN_14073b360`.
+  - `vtable+8(handle)` (pass 4: `0x140d9fcf0`) returns a pointer to the loaded MATERIAL
+    record's MECHANICS block: 4 floats (`+0x00..+0x0c`) copied to `wheel+0x2a4..+0x2b0`,
+    `+0x10`/`+0x14` used by `FUN_140733d50` for the surface depth (stored at `wheel+0x290`).
+    `vtable+0x10` (`0x140d9fd20`) returns `def+0x24` = `MECHANICS.tyre_code` (the tyre-model
+    selection id). `vtable+0x20` (`0x140d9fd60`) returns the material-name hash code used by
+    `FUN_14074ec60`. Details in section 13.1.
   - `FUN_14073be80` reads the per-wheel slope/normal contact and `FUN_140743680(phys+0x2bd0)`
     = `phys+0x3018` (condition block, section 1).
 
@@ -669,9 +685,10 @@ New DR2 findings (same private decomp, no game run):
 
 - Fill and blend:
   - Base set: when the surface handle changes, `FUN_140741f10` asks the car tyre controller
-    `*(car+0xc08)` vtable `+0x68` for a parameter blob with `(wheel, surface interface id,
-    condition value)`, then `FUN_1407401d0` unpacks it. The base is written to `wheel+0x2d8`
-    when the block is fresh (`wheel+0x2c0+0x14 == 0`); a second copy goes to `wheel+0x35c`.
+    `*(car+0xc08)` vtable `+0x68` for a parameter blob with `(wheel index, MECHANICS.tyre_code,
+    condition value)`, then `FUN_1407401d0` unpacks it. `tyre_code == 0` uses the default set
+    `FUN_140741df0`. The base is written to `wheel+0x2d8` when the block is fresh
+    (`wheel+0x2c0+0x14 == 0`); a second copy goes to `wheel+0x35c`.
   - Per step `FUN_14073fea0(dt, |v|^2)`: `a = clamp(|v|^2 / 8.9408, 0, 1)`;
     `f = 0.2 ^ ((a * dt) / 0.2)`; calls `FUN_140730d30(wheel, 1 - f)` ->
     `FUN_1407421d0(wheel+0x2c0, t = 1 - f)` = `(1 - t) * base + t * condition copy`
@@ -692,3 +709,105 @@ New DR2 findings (same private decomp, no game run):
 
 No code change in DriftCore this pass: no new rule was proven for the road feel, and the
 findings above only correct the map of DR2's internals.
+
+## 13. Pass 4 (2026-12-23): the surface interface, bumps, slowdown, wear
+
+### 13.1 The physics-world surface interface
+
+`phys+0x1198` is a global two-part singleton, passed in the car-physics constructor chain
+`FUN_140da13d0 -> FUN_140730ef0 -> FUN_1407469f0` (`&DAT_1420209e0`). It is not a module
+DLL: DR2 ships one exe and no physics or script modules.
+
+- Wrapper object `0x1420209e0`, vtable `0x141400a98` (`FUN_14009c5f0`):
+  - `+0x00` `0x140c73bd0`: returns the registry object `*(this+8)` = `0x1415bb178`.
+  - `+0x10` `0x140df5930`: returns global `DAT_1415bb5a0` (float, used as a blend alpha).
+  - `+0x18` `0x140515e20`: returns 0 (unused stub).
+  - `+0x20` `0x141089990`: contact-offset helper. `+0x28` `0x140d9fdd0`: segment cast.
+  - `+0x30` `0x140da0000`: raycast. `+0x38` `0x140da0470`: slide query.
+- Raycast `0x140da0000`: builds the query (`FUN_140da1d00`), calls the world query
+  (`FUN_140dfba40`), copies the hit surface (`FUN_140da0640`), returns normal, distance and
+  surface handle. When the surface has a hit list it blends the normal over several hits.
+- Registry object `0x1415bb178`, vtable `0x141400a68` (surface data):
+  - `+0x08` `0x140d9fcf0`: `handle -> blockBase + handle`. `blockBase` is the offset of the
+    current element registered by `FUN_140db6e50` (entry size 0x34, the MECHANICS block of
+    the loaded MATERIAL record; the loader table is built by `FUN_140db02d0`).
+  - `+0x10` `0x140d9fd20`: `handle -> *(uint*)(def+0x24)` = `MECHANICS.tyre_code`
+    (4 chars stored little-endian, for example `TRMD` = 0x444d5254).
+  - `+0x20` `0x140d9fd60`: `handle -> dword[handle] * 0x9bf02ed9` = material-name hash
+    code; `FUN_14074ec60` compares it with `0x2b424f43` and `0x2b574243` (two cobblestone
+    material codes) to add extra slowdown.
+- MECHANICS fields read through the interface: `+0x00..+0x0c` (copied to `wheel+0x2a4..`),
+  `+0x10/+0x14` (depth), `+0x24` (`tyre_code`), `+0x28/+0x2c/+0x30` (slowdown). Every caller
+  of the interface slots was checked: `FUN_14073a070`, `FUN_14074ec60`, `FUN_1407500b0`, and
+  the callers of `FUN_140dae560` (`FUN_140da3720`, `FUN_140b82700`, `FUN_14095b330`,
+  `FUN_140a5ae00`, `FUN_14044c130`, `FUN_1404bee10`).
+
+### 13.2 Item 2: surface -> tyre-model block
+
+Chain: raycast -> handle -> MECHANICS block (`0x140d9fcf0`) -> `tyre_code` (`0x140d9fd20`) ->
+`FUN_1407307f0` -> `FUN_140741f10(wheel+0x2c0, id)`. If the code is 0, defaults
+`FUN_140741df0`. Else the controller `*(car+0xc08)` vtable `+0x68` is called with
+`(wheel index, tyre_code, condition value)`; the condition value is
+`FUN_140732420(FUN_1407315c0(car), 9, wheel index)` (normaliser selector 9, the per-wheel
+condition). The controller returns the 33-int blob (header + 14 model params, section 12.3)
+unpacked by `FUN_1407401d0`.
+
+So the surface selection key is `tyre_code` only. The XML `friction`, `dynamicFrictionMax`
+and `dynamicFrictionSpeed` fields are not part of the wheel tyre-block path. The segment
+`tyre_code -> numbers` stays inside the encrypted `tyre_compounds.tmep`.
+
+### 13.3 Item 1: bump fields
+
+- Blended values: `FUN_140733cb0(def)` = `(g*(mag_degraded_scale-1)+1) * bumpsmagnitude`;
+  `FUN_140733d00(def)` = same for `bumpswavelength`; `FUN_140733d50(def)` = same for
+  `depth`; `g = clamp(FUN_140753a70(FUN_140753a30()), 0, 1)` (global degradation/wetness).
+- FFB vibration: `FUN_1409a7e40` seeds two 4-float vibration channels and calls
+  `FUN_14095b330(this, chA, chB, dt)`. Per wheel it reads bump magnitude and wavelength,
+  averages them, computes phase from `speed / wavelength * 2*pi * dt`, and adds the amplitude
+  to channel `[1]` in both channels. `FUN_140a5ae00` does the same with normal-load weights:
+  weighted mean of magnitude, mean of wavelength -> sin/cos phase -> adds a force to the
+  effect output. `FUN_140da3720` (called from `FUN_1400b84a0`, a vehicle presentation
+  update) returns the mean magnitude and wavelength over the four wheels. `FUN_14082700`
+  uses the magnitude for a UI/telemetry value.
+- Ride height: `FUN_14073a070` sets the wheel contact distance (`wheel+0x244`) only from the
+  raycast hit and the suspension geometry; no bump field enters it. `FUN_14044c130` and
+  `FUN_1404bee10` use `depth` (`FUN_140733d50`) to shift the visual wheel/contact pose.
+  No sin/cos bump term exists in the wheel, suspension, tyre or solver code. So in DR2 the
+  XML bumps change FFB vibration and visual depth, not the physics contact height; physical
+  bumps come from the collision mesh raycasts.
+- Unused copies: `FUN_14073a070` copies `MECHANICS +0x00..+0x0c` to `wheel+0x2a4..+0x2b0`
+  and `FUN_140730d30` smooths them into `wheel+0x294..+0x2a0` (and depth to `wheel+0x28c`).
+  No reader of the smoothed wheel fields was found in the exe.
+
+### 13.4 Item 3: slowdown
+
+- `FUN_1407500b0` (called every step from `FUN_14074b8f0`) reads `def+0x28` (`slowdown`),
+  `+0x2c` (`minimumSpeedForSlowdown`) and `+0x30` (`speedForMaximumSlowdown`) per wheel and
+  calls `FUN_14074f700(phys, dt, ...)` with one triplet per wheel.
+- `FUN_14074f700`: for each wheel with strength > 0,
+  `s = clamp((|v| - min) / (max - min), 0, 1) * slowdown`, force `F = -s * m * v_hat`
+  (`m = *(phys+0x370)`), added at the wheel contact point by `FUN_140745db0` (force sum and
+  torque = r x F at `phys+0x340` / `phys+0x350`). It also lowers a per-wheel state by
+  `dt * s / ...` with `FUN_1407308f0`.
+- `FUN_14074ec60` computes an extra strength for the two cobblestone material codes from
+  `wheel+0x15c` / `wheel+0x25c` and passes it through the same force path.
+
+### 13.5 Item 4: fields `+0x18..+0x20`
+
+The MECHANICS parser `FUN_140da3430` reads only: `bumpsmagnitude`, `bumpswavelength`,
+`bumpsmagnitude_degraded_scale`, `bumpswavelength_degraded_scale`, `depth`,
+`depth_degraded_scale`, `tyre_code`, and (in `SURFACE_SLOWDOWN`) `minimumSpeedForSlowdown`,
+`speedForMaximumSlowdown`, `slowdown`. Fields `+0x18`, `+0x1c`, `+0x20` only get a copy from
+the parent record on inheritance and default to 0. No key writes them and no reader exists.
+They are dead in the shipped code.
+
+### 13.6 Still unproven after pass 4
+
+- Any reader (render/audio/effects) of the smoothed wheel fields `0x294..0x2a0`.
+- The collision/body contact consumer of MATERIAL `friction` / `dynamicFrictionMax` /
+  `dynamicFrictionSpeed` (not the wheel path).
+- The numeric content of `tyre_compounds.tmep` (encrypted).
+
+No DriftCore code change: the new facts (slowdown force, `tyre_code` key, bump-to-FFB
+mapping) do not add a proven rule to DriftCore's road model, and applying a slowdown force
+would change drift numbers.
