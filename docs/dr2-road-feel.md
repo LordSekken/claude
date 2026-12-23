@@ -1166,15 +1166,74 @@ Only relative numbers, used as ratios against DriftCore's own base (never as abs
 
 | DR2 proven number | value | where in DriftCore (`include/drift/Tire.h`) |
 |---|---|---|
-| surface grip ratio `p3` (group 0) | TRMD 1.5, TRMW 0.892, GRSD 0.594, GRSW 0.451, GVLD 0.528, GVLW 0.427, ICET 0.45, SNWL 0.347 | scale `mu_lat` / `mu_long` per surface, keeping the car's dry-tarmac value |
+| tarmac grip `h0` (header `wheel+0x2d8`, section 18) | TRMD 1.208, TRMW 0.743, GRSD 0.431, GRSW 0.327, GVLD 0.383, ICET 0.450, SNWL 0.267; tarmac / gravel = 2.80 | scale `mu_lat` / `mu_long` per surface, keeping the car's dry-tarmac value |
+| surface grip ratio `p3` (group 0) | TRMD 1.5, TRMW 0.892, GRSD 0.594, GRSW 0.451, GVLD 0.528, GVLW 0.427, ICET 0.45, SNWL 0.347; tarmac / gravel = 2.53 | same ratio as a cross-check (`mu` per surface) |
 | slip-curve shape | peak slip 20-22 mph, exponent 0.63 | `peak_slip_angle`, `peak_slip_ratio` (peak position) and `tail` (falloff past peak) |
 | long / lat gain pair | dry 1.0 / 0.667; wet 0.667 / 0.999 | ratio `mu_long : mu_lat` (tyre anisotropy) |
 | speed ramp | 0..10 mph, x1.0 moving to x0.4 | shape of the low-speed grip fade (rubber friction `fric_v_peak` / width) |
 | condition row `x` | Low 0, Mid 0.55, MidHigh 0.8 / 0.86, High 1.0 | relative surface grip level scale for track surface tags |
 
-Do not copy: absolute DR2 friction / mu / `h0` values (1.21 tarmac, 0.43 gravel), `m0` (zero for
-tarmac, ice; unresolved path), `Fz` values (2943 / 981 N), solver forces and units, damage/grip-use
-slots `m10..m13`, and the 8x6 block floats. They belong to DR2's own balance and would move
-DriftCore's drift numbers.
+Do not copy: the absolute DR2 force law and units (the `FUN_1407412e0` brush formulas, `Fz`
+2943 / 981 N, solver forces), `m0` (zero for tarmac and ice: it is the loose-surface extra term,
+not peak mu), damage/grip-use slots `m10..m13`, and the 8x6 block floats. Use the numbers above
+only as ratios against DriftCore's own base; the absolute DR2 values belong to DR2's balance and
+would move DriftCore's drift numbers.
 
 No DriftCore code change this pass.
+
+## 18. Pass 8: the header reader - the term that grips tarmac
+
+### 18.1 Readers of `wheel+0x2d8..+0x320` (header h0..h18)
+
+The header is the tyre sub-object at `wheel+0x2c0`: `h_i` is at `wheel+0x2d8 + 4*i` (h0 = friction,
+h2 = rolling term, h3/h7/h8 = curve factors). Functions that read it:
+
+- `FUN_1407410f0(wheel+0x2c0, out, ...)` copies the whole header h0..h18 and model m0..m13 into a
+  local struct and calls `FUN_1407412e0`; it stores 4 floats at `wheel+0x3f8..0x404`. Only caller:
+  `FUN_140737930`. `FUN_1407412e0` is a slip-force model: it reads `h0` as its friction limit
+  (`if (h0 <= 0.01) -> zero force`), the slip `param_2[0x24] / (Fz * load)`, the slip angle
+  (`atan(param_2[0x27])`), Fz `param_2[0x26]`, and the curve values h5/h6/h10/h14..h18. Result:
+  lateral and longitudinal tyre force.
+- `FUN_140737930` itself reads `+0x2e4` (h3), `+0x2f4` (h7), `+0x2f8` (h8) at lines 289-296:
+  `factor = 1 + h8*h3 / pow(max(1, slip^2), h7)`, used to scale the two forces returned by
+  `FUN_1407410f0`. For tarmac h8 = 0, so the factor is 1. For gravel h8 = 0.5, h3 = 1.0, h7 = 0.3
+  (factor up to 1.5). Result: tyre force.
+- `FUN_1407410f0` is also the only caller path for `FUN_1407412e0`; both are called only from
+  `FUN_140737930`. `FUN_140741dd0(wheel+0x2c0)` reads `+0x20` (h2, 0.008 tarmac, 0.015 gravel,
+  0.024 snow) = rolling-resistance term in the longitudinal force (line 508 of `FUN_140737930`).
+- No other reader of the header was found: the other hits on `0x2d8..0x320` in the tree
+  (`FUN_14073a070`, `FUN_140748a40`, `FUN_140739700`, `FUN_140750770`, `FUN_1407658c0`,
+  `FUN_14073be80`, `FUN_14073e0c0`, `FUN_14074d190`, `FUN_140749190`, `FUN_140741ae0`) use the
+  same offsets on other objects (phys, bodies, contact spheres), not on `wheel+0x2c0`.
+
+### 18.2 How the solver path uses the header
+
+- `FUN_140760bd0` (solver) reads grip only from `+0x324` (m0). It does not read any header field.
+- The header reaches the force path through `FUN_140737930`: line 285 calls `FUN_1407410f0`
+  (header model, h0), the result is scaled by h7/h8/h3 and used as wheel force; then line 413
+  calls the solver `FUN_140760bd0` as an extra term (`fVar16 = slip * solver_force`). On loose
+  surfaces both terms are non-zero; on tarmac/ice the solver term is zero (m0 = 0) and the header
+  model alone carries the force.
+
+### 18.3 What this means for tarmac grip
+
+- Tarmac and ice grip come from the header slot `h0 = out[0] = f18 * rec[3]` at `wheel+0x2d8`
+  (slot 0 of the tmep header), computed by `FUN_1410872b0` and read by `FUN_1407410f0` ->
+  `FUN_1407412e0`.
+- Pinned values (group 0, matching condition row and compound, w = 0.5):
+
+| code | h0 (grip) | h0 / TRMD |
+|---|---|---|
+| TRMD (tarmac dry) | 1.208 | 1.00 |
+| TRMW (tarmac wet) | 0.743 | 0.62 |
+| GRSD (gravel dry) | 0.431 | 0.36 |
+| GRSW (gravel wet) | 0.327 | 0.27 |
+| GVLD (low grip dry) | 0.383 | 0.32 |
+| ICET (ice) | 0.450 | 0.37 |
+| SNWL (snow) | 0.267 | 0.22 |
+
+- Tarmac / gravel ratio: 1.208 / 0.431 = 2.80 (the `p3` ratio 1.5 / 0.594 = 2.53 agrees).
+- h0 range with the per-wheel blend w: `f18` moves between 0.75 and 0.86 (tarmac), so TRMD h0 is
+  1.125..1.290; at w = 0.5 it is 1.208.
+- The m0 warning from section 17 is resolved: m0 is the loose-surface solver cap, not peak mu.
+  The grip number for tarmac is h0 = 1.208 and for ice is h0 = 0.450.
