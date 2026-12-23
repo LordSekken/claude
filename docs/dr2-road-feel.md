@@ -63,15 +63,61 @@ MECHANICS struct (`0x34` bytes), offsets proven in `FUN_140da3430`:
 | +0x2c | minimumSpeedForSlowdown | |
 | +0x30 | speedForMaximumSlowdown | |
 
-Each road contact carries a **surface type byte**. `FUN_14073be80` (contact / ground query)
-reads the surface-type data from `FUN_14057d550(phys+0x2bd0) + 8`: per-wheel bytes at
-`+0x118[4]`, plus floats at `+0x3c`, `+0x40`, `+0x48`, `+0x4c`. Behaviour of the type byte in
-code (values proven, name mapping not proven):
+MECHANICS values are stored as plain 32-bit floats (no obfuscation). The parser sets these
+defaults when the element is missing: `+0x00 = 0.001`, `+0x04 = 0`, `+0x08 = 1.0`,
+`+0x0c = 1.0`, `+0x10 = 0`, `+0x14 = 1.0`, `+0x18..+0x20 = 0`. The `SURFACE_SLOWDOWN`
+element holds `slowdown` (`+0x28`), `minimumSpeedForSlowdown` (`+0x2c`) and
+`speedForMaximumSlowdown` (`+0x30`); a missing element keeps the defaults (0, 0, 0).
 
-- type `0x01`: flag tested in the per-wheel force step `FUN_140737930`.
-- type `0x02`: special path: in the friction solver one input is multiplied by `wheel+0x34c`,
-  and `FUN_140730300` returns `0.5` instead of `1.0` for a suspension force factor.
-- type `0x03`: excluded from part of the wheel update in `FUN_1407501a0` and `FUN_14073f220`.
+### Per-wheel condition byte (not a surface type)
+
+The physics surface manager (`phys+0x2bd0`) holds a per-wheel **condition byte** at
+`FUN_14057d550(phys+0x2bd0) + 0x118 + wheel`. It is not a material or surface-type enum: the
+writers show it is a per-wheel damage / state level.
+
+- `0` = intact. Set by the service / repair path `FUN_14018f400` (`FUN_140732580(car, wheel, 0)`).
+- `1` = light damage. Set by the impact handler `FUN_1407636b0` when the impact force is above
+  the lower threshold (`param_1+0x34`, clamped to >= 1.0) and the current level is `0`; also
+  set by the service event `FUN_1400d0cf0`. The state update `FUN_140744c10` can raise `1` to
+  `2` when the wheel is loaded and fast.
+- `2` = heavy damage. Set by the impact handler `FUN_1407636b0` when the impact force is above
+  the upper threshold (`param_1+0x38`); also set by `FUN_1400d0830`.
+- `3` = destroyed / removed. Set by the damage component `FUN_1400d0930` (component types 9, 10
+  and 12 map to wheel indexes 2, 3 and 1) through `FUN_140732580(car, wheel, 3)`.
+
+Where the level changes wheel physics:
+
+- `1`: the tyre model call `FUN_1407410f0` gets a `true` flag (`FUN_140737930`) that scales two
+  tyre parameters by `2.0` and `1.5`; `FUN_14073d900` blends a contact value 5 % toward a
+  load-derived value. In the condition update `FUN_140763bc0` a `1` wheel can add to the
+  contact accumulator `+0x40 + wheel*4`.
+- `2`: `FUN_140730300` returns `0.5` (suspension force factor); `FUN_14073d900` zeroes three
+  contact targets; the friction solver input `param_1[1]` is multiplied by the decoded
+  `wheel+0x34c`; `FUN_140737930` replaces the tyre split with a direct `velocity / |v| * k`
+  term (`k` = decoded `wheel+0x350`).
+- `3`: the wheel is skipped in `FUN_1407501a0`, `FUN_140749590`, `FUN_14073a070` (raycast hit),
+  `FUN_14073be80` and `FUN_140744c10`; `FUN_1407305b0` returns `1` for it.
+
+### Per-wheel condition block (`phys+0x3018`)
+
+`FUN_140743680(phys+0x2bd0)` returns `phys+0x3018`, a `~0x100`-byte block built by
+`FUN_140762720` and filled every frame by `FUN_140744c10` (called from the surface-condition
+update `FUN_1407424d0`). Layout:
+
+- Header (`0x2c` bytes): `+0x00`, `+0x04`, `+0x08`, `+0x0c`, `+0x10`, `+0x14`, `+0x18`,
+  `+0x1c`, `+0x20`, `+0x24`, `+0x28` floats; several are clamped ratios (`+0x0c`, `+0x1c`
+  in `1..4`; `+0x00`, `+0x10` in `0..2`). The wheel step reads header `+0x14`, `+0x18`,
+  `+0x1c`, `+0x20` and the flags at `+0xdc`, `+0xe4`, `+0xec`.
+- Four wheel records of `0x2c` bytes at `+0x2c + wheel*0x2c`. Record floats: `+0x00`, `+0x04`,
+  `+0x08`, `+0x0c`, `+0x10` (clamped <= 0.1), `+0x14` (random phase angle 0..2pi),
+  `+0x18`, `+0x1c`, `+0x20`, `+0x24`, and a bool at `+0x28`. `FUN_14073be80` reads record
+  `+0x10` and `+0x14` as an angle scale and angle offset for the contact frame; `FUN_14073f220`
+  reads `+0x14`, `+0x1c`, `+0x20`; `FUN_140736cc0` reads `+0x04`; `FUN_1407479a0` reads
+  record `+0x18`; `FUN_14074fcd0` reads the `+0x28` bool.
+- The values come from the surface state object `*(phys+0x2bd0+0x440)` (interpolated pairs of
+  start/end values, e.g. `+0x84/+0x88`, `+0xc0/+0xc4`, `+0xb8/+0xbc`, `+0xec/+0xf0`,
+  `+0xf4/+0xf8`, `+0xfc/+0x100`, `+0x144/+0x148`, `+0x18c/+0x190`), i.e. the track surface
+  condition (mud, water, dust, wear) and not the MECHANICS bump fields.
 
 ## 2. Tyre-road contact and force pipeline
 
@@ -92,24 +138,57 @@ Call chain (all proven by decompilation):
 - Other physics globals near the FFB block: `_DAT_1415a9ce4` (substep), `_DAT_1415a9cfc`,
   `_DAT_1415a9d00`, `DAT_1415a9d04`.
 
-### Friction solver `FUN_140760bd0`
+### Friction solver `FUN_140760bd0` (proven field mapping)
 
-Inputs: a float block `param_1` taken from wheel fields `+0x324..+0x358`, `+0x2d0`, `+0x27c`,
-`+0x2e4`, `+0x2f4`, `+0x2f8`, `+0x350`; a state block `param_3`; surface type 2 multiplies one
-input by `wheel+0x34c`. Outputs: `param_2[0] = Fx`, `param_2[1] = Fy`, `param_2[2] = grip usage`
-(0..1).
+Caller `FUN_140737930` builds the inputs and calls `FUN_140760bd0(block, out, state)`.
 
-- Speed term: `*(param_3 + 0x28) * 2.2369363` (m/s -> mph). A ramp runs between `param_1[4]`
-  and `param_1[5]` (or `param_1[6]`, `param_1[7]` for negative speed) to the multiplier
-  `param_1[8]`.
-- Combined slip `m = sqrt(a^2 + b^2)`.
-- Curve: `slip^2 * param_1[0] / (param_1[3] / 2.2369363)^2`, capped at `param_1[0]`, times
-  `pow(clamp(slip_ratio), param_1[9])`, times `param_3[0x30] * load`, divided by
-  `param_3[0x10]`, then split into the two components by `component / m`.
-- The exact field mapping of `param_1` / `param_3` to MATERIAL / MECHANICS fields is **not
-  fully traced**. What is proven: the surface material supplies friction, a dynamic friction
-  maximum and a dynamic friction speed, and a load- and slip-shaped combined-slip force (the
-  same structure DriftCore already uses).
+`param_1` is a local copy of 11 floats from the wheel tyre state (wheel base
+`phys+0x1480 + n*0x420`):
+
+| Slot | Wheel field | Role read from the formula |
+|---|---|---|
+| `[0]` | `+0x324` | peak friction coefficient (force cap); `<= 0` gives zero force |
+| `[1]` | `+0x328` | longitudinal slip gain; multiplied by decoded `+0x34c` when the condition byte is `2` |
+| `[2]` | `+0x32c` | lateral slip gain |
+| `[3]` | `+0x330` | slip speed at peak, mph (`/ 2.2369363` to m/s) |
+| `[4]`, `[5]` | `+0x338`, `+0x33c` | forward speed ramp start / end, mph |
+| `[6]`, `[7]` | `+0x340`, `+0x344` | reverse (negative speed) ramp start / end, mph |
+| `[8]` | `+0x348` | ramp multiplier at the end of the ramp |
+| `[9]` | `+0x334` | force-curve exponent (`pow(m, [9])`) |
+| `[10]` | `+0x358` | grip-usage rate per second |
+
+`param_3` is the per-call state block built in `FUN_140737930`:
+
+| State | Source | Role |
+|---|---|---|
+| `+0x08` | dt | time step |
+| `+0x0c` | per-wheel slip input | normalised by `+0x30 * dt` |
+| `+0x10` | `mass * 9.81 * 0.25 * dt` | weight per wheel times dt |
+| `+0x28` | forward contact velocity (m/s) | forward slip; `* 2.2369363` gives mph |
+| `+0x2c` | lateral contact velocity (m/s) | lateral slip |
+| `+0x30` | `wheel+0x2d0` | slip normaliser |
+| `+0x34` | `wheel+0x27c` | grip already used (0..1) |
+
+Output: `param_2[0] = Fx`, `param_2[1] = Fy`, `param_2[2] = grip usage` (0..1).
+
+Solver steps, in order:
+
+1. `G = min(1, [10] * dt + state[0x34])`. `D = state[0x30] * dt`. `s = state[0x0c] / D`;
+   if `s <= 1e-6` or `[0] <= 0`, return `Fx = Fy = 0` and grip `G`.
+2. Speed `v = state[0x28] * 2.2369363` mph. Ramp `f = 1`; for `v > 0` (start `[4]`, end `[5]`)
+   or `v <= 0` with `-v` (start `[6]`, end `[7]`), if `end > start + 1` then
+   `t = clamp((v - start) / (end - start), 0, 1)` and `f = 1 + t * ([8] - 1)`; clamp `f` to
+   `0..1`. Grip factor `g = min(G, f)`.
+3. `lat = state[0x2c] * [2] * g`, `lon = [1] * state[0x28]`, `m = sqrt(lat^2 + lon^2)`.
+4. Curve `Fc = m^2 * [0] / ([3] / 2.2369363)^2`, clamped to `0..[0]`. Force magnitude
+   `F = Fc * pow(m, [9]) * D / state[0x10]`. `Fy = lat / m * F`, `Fx = lon / m * F`.
+
+So the solver is a peak-friction times slip-shape model over combined slip, with a
+speed-dependent grip ramp and an exponent. The 11 slots are the tail of the tyre state
+selected by the compound; the link from a MATERIAL field (`friction`, `dynamicFrictionMax`,
+`dynamicFrictionSpeed`) to one specific slot is **not proven** (the compound setter
+`FUN_140743780` writes the slots from compound parameters; the material feeds the compound
+choice through `tyre_code`).
 
 ## 3. Surface parameter table (DR2 data, measured)
 
@@ -173,23 +252,32 @@ Key strings near the material parser: `bumpsmagnitude 0x141400cc0`, `bumpswavele
 ## 4. Bumps and rough surfaces
 
 - Each material carries its own bump magnitude and wavelength (table above). The physics loader
-  puts them in the MECHANICS struct (`+0x00`, `+0x04`) and copies them to registered
-  listeners. The wheel contacts the track physics mesh through the raycast; the exact line
-  where a wheel turns `bumpsmagnitude` / `bumpswavelength` into a contact force or
-  suspension displacement was **not traced**.
+  puts them in the MECHANICS struct (`+0x00` wavelength, `+0x04` magnitude, `+0x08` wavelength
+  degraded scale, `+0x0c` magnitude degraded scale, `+0x10` depth, `+0x14` depth degraded
+  scale) and copies the `0x34`-byte struct to the listener registered by `FUN_140525c20`
+  (`FUN_140db6e50` -> `FUN_1409bd0e0`). The wheel step per-wheel block (`phys+0x3018`, see
+  section 1) does **not** hold these fields: it is the surface-condition block (mud / water /
+  dust / wear), filled by `FUN_140744c10` from the surface state object, not from MECHANICS.
+  No reader of the MECHANICS bump fields in the wheel force path was found, so where
+  `bumpsmagnitude` / `bumpswavelength` and the `*_degraded_scale` fields become a contact force
+  or suspension displacement is still **not proven**.
 - Degraded surface: the fields `bumpswavelength_degraded_scale`,
   `bumpsmagnitude_degraded_scale` and `depth_degraded_scale` exist per material. For the entire
   gravel family (`GLD_`, and every dirt/sand/mud material that inherits it) they are 2.0
   (amplitude doubles), 0.9 (wavelength shortens) and 0.95 (depth). The track file
   `surface_deg.xml` and the profile/race fields `surface_degradation_level` and
   `surface_degradation_enabled` exist (`FUN_1404e9030`, `FUN_1404e6d90` are save/telemetry
-  serializers, not physics). The code that blends fresh -> degraded values was **not traced**.
+  serializers, not physics). Where these scales are applied to a wheel is still **not
+  proven** (see the bump bullet above).
 - Other surface-related strings found: `surfaceMoisture` `0x1412a2dd0`,
   `surfaceWaterAmount` `0x1412a2de0` (in `FUN_1406bec30`), `surfaceSwitch`, `surfaceWeight`,
   `surfaceScalar`, `surfaceStoneDuration` around `0x1413b1960` (in `FUN_140b070b0`, effect /
   audio side), `bump_likelihood 0x1413a3db8`.
 - Slowdown: minimum and maximum speed fields exist per material (20 and 40), with the magnitude
-  in MECHANICS `+0x28`. The consumer was **not traced**.
+  in MECHANICS `+0x28`. They are parsed as plain floats (`FUN_140da3430`), default 0. No
+  reader of `+0x28` / `+0x2c` / `+0x30` in the wheel force step or the friction solver was
+  found. The speed ramp inside the friction solver (`param_1[4..8]`) is a grip ramp over
+  speed, not a speed limiter. So the slowdown magnitude and its consumer are **not proven**.
 
 ## 5. Rubber and marbles
 
@@ -287,20 +375,34 @@ Deliberately not borrowed:
   and the ramp consumer are stored, but the `slowdown` magnitude is not in the extracted XML
   and the consumer was not traced, so there is no proven number to apply.
 - The softness fields: they are only used by vegetation, not by any road material.
-- The surface-type byte branches (types 1/2/3): the values are proven, the material-to-type
-  mapping and meaning are not.
+- The per-wheel condition byte (`1/2/3`): it is a wheel damage level, not a surface type (see
+  section 1). DriftCore has no wheel damage model, so it has no counterpart to apply.
 - Rubber walls / `SCRATCH` decal layer / `MUD2` dirt layer: those are body and effect layers,
   not tyre-road contact.
 
 ## 9. Open points
 
+Resolved in this pass:
+
+- Friction solver field mapping (`FUN_140760bd0`): all 11 `param_1` slots and all `param_3`
+  fields are mapped (section 2).
+- The per-wheel `1/2/3` byte is a wheel damage level, not a surface type (section 1).
+- `MECHANICS` fields are plain floats; defaults and `SURFACE_SLOWDOWN` parsing are proven
+  (section 1).
+- `tyre_compounds.tmep` (extracted copy `cars/tyres/tyre_compounds.tmep`, 6520 bytes): byte
+  entropy is 7.96 of 8 with all 256 byte values present and no repeated blocks, so it is
+  encrypted or compressed. No key or loader routine for the `.tmep` content was found, so it
+  **cannot be read**. The `wear` fields (`MECHANICS +0x18..+0x20`) are parsed by name but their
+  consumer was not traced.
+
+Still not proven:
+
 1. Where `bumpsmagnitude` / `bumpswavelength` and the `*_degraded_scale` fields are consumed
-   in the wheel or contact step (candidate: the surface mechanics listener copy from
-   `FUN_140db6e50`; the writer to the wheel-state surface block was not located).
-2. The exact field mapping of the friction solver inputs (`FUN_140760bd0`) to MATERIAL and
-   MECHANICS fields, including the surface type 2 multiply by `wheel+0x34c`.
-3. The surface type byte enum meaning (which type is loose ground, kerb or tarmac).
-4. `tyre_compounds.tmep` (encrypted) and the `wear` fields in the mechanics struct.
+   in the wheel or contact step. The per-wheel block at `phys+0x3018` is the surface-condition
+   block and does not carry them.
+2. Which MATERIAL field (`friction`, `dynamicFrictionMax`, `dynamicFrictionSpeed`) maps to
+   which solver slot through the compound setter `FUN_140743780` / `FUN_140741f10`.
+3. The consumer of the `slowdown` magnitude (`MECHANICS +0x28`) and its speed ramp fields.
 
 None of these blocks the items implemented above: the degraded scales, the bump values and
 the static-to-dynamic relation are read directly from DR2's data file and loader code.
