@@ -176,6 +176,8 @@ void ADriftCarPawn::StartLocal()
 			Get(TEXT("FfbKerb"), Vehicle->ffb.kerb_effects);
 			Get(TEXT("FfbSlip"), Vehicle->ffb.slip_effects);
 			Get(TEXT("FfbAbs"), Vehicle->ffb.abs_effects);
+			Get(TEXT("FfbSteerFall"), Vehicle->ffb.steer_fall);
+			Get(TEXT("FfbSteerFallStart"), Vehicle->ffb.steer_fall_start);
 			Get(TEXT("FfbFilter"), Vehicle->ffb.filter);
 			Get(TEXT("FfbGamma"), Vehicle->ffb.gamma);
 			Get(TEXT("FfbLowSpeedKmh"), Vehicle->ffb.low_speed_kmh);
@@ -189,9 +191,9 @@ void ADriftCarPawn::StartLocal()
 			{
 				bLut = Vehicle->LoadFfbLut(TCHAR_TO_UTF8(*LutPath));
 			}
-			UE_LOG(LogDrift, Log, TEXT("FFB settings: gain %.2f min force %.2f dynamic damping %.2f road %.2f kerb %.2f slip %.2f filter %.2f, curve %s"),
+			UE_LOG(LogDrift, Log, TEXT("FFB settings: gain %.2f min force %.2f dynamic damping %.2f road %.2f kerb %.2f slip %.2f abs %.2f steer drop %.2f past %.2f lock, filter %.2f, torque ref %.1f N m, curve %s"),
 				Vehicle->ffb.gain, Vehicle->ffb.min_force, Vehicle->ffb.dynamic_damping, Vehicle->ffb.road_effects, Vehicle->ffb.kerb_effects,
-				Vehicle->ffb.slip_effects, Vehicle->ffb.filter,
+				Vehicle->ffb.slip_effects, Vehicle->ffb.abs_effects, Vehicle->ffb.steer_fall, Vehicle->ffb.steer_fall_start, Vehicle->ffb.filter, Vehicle->ffb_torque_ref,
 				bLut ? *FString::Printf(TEXT("LUT %s (%d points)"), *LutPath, static_cast<int32>(Vehicle->FfbLutSize()))
 				     : *FString::Printf(TEXT("gamma %.2f%s"), Vehicle->ffb.gamma, LutPath.IsEmpty() ? TEXT("") : TEXT(" (LUT file missing)")));
 		}
@@ -779,6 +781,10 @@ void ADriftCarPawn::Tick(float DeltaSeconds)
 	if (Wheel)
 	{
 		Vehicle->ffb.gain = Wheel->Map.FfbGain;
+		Vehicle->ffb.min_force = Wheel->Map.FfbMinForce;
+		Vehicle->ffb.filter = Wheel->Map.FfbFilter;
+		Vehicle->ffb.steer_fall = Wheel->Map.FfbSteerFall;
+		Vehicle->ffb.steer_fall_start = Wheel->Map.FfbSteerFallStart;
 		Vehicle->ffb.road_effects = Wheel->Map.FfbRoad * FfbFxScale;
 		Vehicle->ffb.kerb_effects = Wheel->Map.FfbKerb * FfbFxScale;
 		Vehicle->ffb.slip_effects = Wheel->Map.FfbSlip * FfbFxScale;

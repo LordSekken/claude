@@ -20,9 +20,11 @@ struct FDriftWheelMapping
 	// Force feedback, same names and ranges as AC (controls.ini / ff_post_process.ini) and ACC (Controls
 	// menu). DriftCore applies the chain (Vehicle::FfbConfig); these are the [DriftWheel] overrides.
 	float FfbGain = 0.90f;           // AC FF_GAIN / ACC forceFeedbackGain, 0..1
-	float FfbMinForce = 0.13f;       // AC MIN_FF / ACC minimumForceFeedback, 0..0.3 (floor for small forces)
-	float FfbDynamicDamping = 0.52f; // ACC dynamicDamping / AC gyro, 0..1
-	float FfbRoad = 0.50f, FfbKerb = 0.20f, FfbSlip = 0.09f, FfbAbs = 0.f;   // AC road / kerb / slip / ABS, 0..1
+	float FfbMinForce = 0.0f;        // AC MIN_FF / ACC minimumForceFeedback, 0..0.3 (floor for small forces; AC: 0)
+	float FfbDynamicDamping = 0.0f;  // ACC dynamicDamping / AC gyro, 0..1 (AC: gyro off)
+	float FfbRoad = 0.50f, FfbKerb = 0.20f, FfbSlip = 0.09f, FfbAbs = 0.21f;   // AC road / kerb / slip / ABS, 0..1
+	float FfbSteerFall = 0.70f;      // measured AC drop at full lock (0 = none, 1 = force -> 0)
+	float FfbSteerFallStart = 0.60f; // |steer| fraction of lock where the drop starts
 	float FfbFilter = 0.04f;         // AC FILTER_FF, 0..0.9
 	float FfbGamma = 1.0f;           // AC GAMMA post-process (used when no LUT file is loaded)
 	FString FfbPostLut;              // AC ff_post_process LUT file (in|out lines); empty = gamma

@@ -50,6 +50,8 @@ void FDriftWheelMapping::Load()
 	GConfig->GetFloat(S, TEXT("FfbKerb"), FfbKerb, GGameIni);
 	GConfig->GetFloat(S, TEXT("FfbSlip"), FfbSlip, GGameIni);
 	GConfig->GetFloat(S, TEXT("FfbAbs"), FfbAbs, GGameIni);
+	GConfig->GetFloat(S, TEXT("FfbSteerFall"), FfbSteerFall, GGameIni);
+	GConfig->GetFloat(S, TEXT("FfbSteerFallStart"), FfbSteerFallStart, GGameIni);
 	GConfig->GetFloat(S, TEXT("FfbFilter"), FfbFilter, GGameIni);
 	GConfig->GetFloat(S, TEXT("FfbGamma"), FfbGamma, GGameIni);
 	GConfig->GetString(S, TEXT("FfbPostLut"), FfbPostLut, GGameIni);

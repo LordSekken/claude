@@ -44,8 +44,8 @@ struct CarSpec {
 	TireParams tire_f, tire_r;
 	SuspGeom geom_f, geom_r;           // hardpoints (AC suspensions.ini); invalid = simple vertical travel
 	double rim_lock_deg = 450.0;      // steering wheel angle at full lock (half the wheel's rotation)
-	double ffb_torque_ref = 95.0;     // column torque (N m) for full FFB - fit per car with ac_replay ... ffb
-	double ffb_torque_exp = 1.0;      // force = (T / ref)^exp, soft-limited; AC's wheel force is linear in T
+	double ffb_torque_ref = 99.0;     // column torque (N m) for full FFB at gain 0.9 (= AC's T/110 with the live run fit)
+	double ffb_torque_exp = 1.0;      // force = (T / ref)^exp, clipped; AC's force is linear in the column torque
 	double steer_lock = Deg2Rad(35.0);
 	double ackermann = 0.6;
 	double brake_torque = 3200.0;

@@ -1231,8 +1231,6 @@ void Vehicle::ComputeFfb(double dt) {
 		// in) is the torque for full scale. ffb_torque_exp = 1; > 1 is kept only for old car files.
 		const double ax = std::pow(std::fabs(col) / (ffb_torque_ref > 1.0 ? ffb_torque_ref : 95.0), ffb_torque_exp > 0.1 ? ffb_torque_exp : 1.0);
 		x = col < 0.0 ? -ax : ax;
-		// Optional steering-angle shaping, off by default: AC's force has no such drop.
-		if (ffb_steer_shape) x *= Clamp(0.25 + 1.85 * std::fabs(in.steer), 0.3, 1.0);
 	} else if (fz_sum > 1.0) {
 		// No suspension geometry (analysis cars): AC's measured force vs front slip, scaled to N m so the
 		// same gain / curve / floor chain applies.
@@ -1240,6 +1238,14 @@ void Vehicle::ComputeFfb(double dt) {
 		const double col = FfbFilter(FfbCurve(Rad2Deg(slip_sum / fz_sum)) * load * ffb_torque_ref, dt) + FfbGyroTorque();
 		const double ax = std::pow(std::fabs(col) / (ffb_torque_ref > 1.0 ? ffb_torque_ref : 95.0), ffb_torque_exp > 0.1 ? ffb_torque_exp : 1.0);
 		x = col < 0.0 ? -ax : ax;
+	}
+	// Measured AC steering drop (live run 2026-12-22): past 0.60 of lock the force falls in a straight ramp,
+	// to 0.20x at full lock. AC's column torque itself falls that way at big countersteer angles; our tyre /
+	// steering geometry keeps more torque there, so the shape is applied to the force.
+	{
+		const double s0 = Clamp(ffb.steer_fall_start, 0.0, 0.98);
+		const double drop = Clamp((std::fabs(in.steer) - s0) / (1.0 - s0), 0.0, 1.0);
+		x *= 1.0 - Clamp(ffb.steer_fall, 0.0, 1.0) * drop;
 	}
 	// Shared AC/ACC chain: gain -> post-process curve -> min-force floor -> low-speed gain -> fade.
 	double f = FfbShape(x, speed * 3.6) + rumble;

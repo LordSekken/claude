@@ -235,7 +235,6 @@ public:
 	double air_t = 20.0, road_t = 25.0;   // deg C, for the tyre thermal model
 	double ffb_torque_ref = 95.0, ffb_torque_exp = 1.0;   // column torque for full force (kinematic steering)
 	double ffb_rim_damp = 0.0;      // N m per rad/s of rim motion: damps hands-off swing (measured 0.8 Hz full-scale oscillation)
-	bool ffb_steer_shape = false;   // scale the force down near centre by steering angle; not in AC's force (see Vehicle.cpp)
 	// All tyres back to temp (cold pressure as set); called once at construction with air_t + 5.
 	void ResetTires(double temp);
 
@@ -302,21 +301,28 @@ public:
 	// Force feedback settings, same names and ranges as AC (controls.ini, ff_post_process.ini,
 	// assetto_corsa.ini) and ACC (Controls menu: Gain, Minimum force, Dynamic damping, Road effects,
 	// Frequency / Steer lock). The force comes from the front tyres' torque about the kingpins; these
-	// settings shape it the way AC and ACC do (see Vehicle.cpp, ComputeFfb).
+	// settings shape it the way AC does (see Vehicle.cpp, ComputeFfb).
+	// Defaults = the owner's OG Assetto Corsa setup + the 2026-12-22 live AC run fit (BDC Miata, Brooklyn):
+	// finalFF = clamp(T / 110 N m) x (1 - 0.70 x ramp past 0.60 of steer lock), no min-force floor,
+	// gyro off, filter 0.04, gain 0.7 with FFMULT 1.8 folded into the per-car torque reference.
 	struct FfbConfig {
 		double gain = 0.90;             // AC FF_GAIN / ACC forceFeedbackGain, 0..1 (1 = 100 %), before the curve
-		double min_force = 0.13;        // AC MIN_FF / ACC minimumForceFeedback, 0..0.3: floor for small forces
-		double dynamic_damping = 0.52;  // ACC dynamicDamping / AC gyro: gyroscopic weight, grows with speed, 0..1
+		double min_force = 0.00;        // AC MIN_FF / ACC minimumForceFeedback, 0..0.3: floor for small forces (AC: 0)
+		double dynamic_damping = 0.00;  // ACC dynamicDamping / AC gyro: gyroscopic weight, grows with speed, 0..1 (AC: off)
 		double road_effects = 0.50;     // AC road / ACC roadEffects, 0..1: road buzz from body heave
 		double kerb_effects = 0.20;     // AC kerb, 0..1: sawtooth rumble on kerbs (any wheel)
 		double slip_effects = 0.09;     // AC slip, 0..1: 19 Hz buzz when tyres slide
-		double abs_effects = 0.00;      // AC ABS, 0..1: 100 Hz square while ABS acts (DriftCore has no ABS)
+		double abs_effects = 0.21;      // AC ABS, 0..1: 100 Hz square while ABS acts (DriftCore has no ABS yet)
 		double filter = 0.04;           // AC FILTER_FF, 0..0.9: 1-pole smoothing of the column torque at 333 Hz
 		double gamma = 1.0;             // AC GAMMA post-process, |x|^gamma (used when no LUT is loaded)
 		double low_speed_kmh = 3.0;     // AC LOW_SPEED_FF SPEED_KMH
 		double low_speed_min = 0.24;    // AC LOW_SPEED_FF MIN_VALUE
 		double damper_gain = 1.0;       // AC DAMPER_GAIN
 		double damper_min_level = 0.0;  // AC DAMPER_MIN_LEVEL
+		// Measured AC behaviour (live run, BDC Miata/Brooklyn, 2026-12-22): AC's column torque falls past ~0.6 of
+		// steering lock (near full countersteer in deep drifts AC sends 0.27, a plain linear map 0.42).
+		double steer_fall = 0.70;        // force multiplier drop at full lock (0 = none, 1 = force -> 0)
+		double steer_fall_start = 0.60;  // |steer| fraction of lock where the drop begins
 	} ffb;
 	// AC ff_post_process.ini LUT: file of "in|out" lines (0..1 -> 0..1), applied like AC's LUT curve.
 	// Empty or fewer than 2 valid lines = gamma above. Returns false and keeps no table if unreadable.

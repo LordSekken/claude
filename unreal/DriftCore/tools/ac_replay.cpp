@@ -80,7 +80,7 @@ int main(int argc, char** argv) {
 	const double window = argc > 3 ? std::atof(argv[3]) : 0.5;
 	const double ratio = argc > 4 ? std::atof(argv[4]) : 8.5;
 	const bool ffb = argc > 5 && std::string(argv[5]) == "ffb";
-	struct FfbPair { double t, ff, drift, steer, fslip, force; };   // t, ff, force in AC's sign, all at the window's end
+	struct FfbPair { double t, ff, drift, steer, fslip, force, speed; };   // t, ff, force in AC's sign, at the window's end
 	std::vector<FfbPair> ffb_pairs;
 	// Real time between rows: recorder versions before real timestamps wrote
 	// t = row / 100, but AC only refreshes its shared memory at the frame rate
@@ -178,7 +178,7 @@ int main(int argc, char** argv) {
 		{ const double dp = our_drift - ac0, da = ac1 - ac0; base2 += da * da; sxy += dp * da; sxx += dp * dp; syy += da * da; }
 		// |final_ff| > 1 is an AC glitch (spikes up to 35 around contacts and resets).
 		if (ffb && std::fabs(b["final_ff"]) <= 1.0)
-			ffb_pairs.push_back({-v.SteerTorque(), b["final_ff"], std::fabs(ac1), b["steer"], v.Wheel(0).slip_angle * 57.29578, -v.FfbForce()});
+			ffb_pairs.push_back({-v.SteerTorque(), b["final_ff"], std::fabs(ac1), b["steer"], v.Wheel(0).slip_angle * 57.29578, -v.FfbForce(), b["speed_kmh"]});
 		if (std::getenv("FRONT_DEBUG") && std::fabs(ac0) > 25 && std::fabs(a["steer"]) < 0.05 && std::fabs(b["steer"]) < 0.05 && unw_n < 1e9) { static int k = 0; if (k++ < 3) std::printf("dbg drift %.1f ours front v_lat %.2f v_long %.2f slip %.1f deg wheel steer %.2f deg yaw %.2f\n", v.DriftAngleDeg(), v.Wheel(0).v_lat, v.Wheel(0).v_long, v.Wheel(0).slip_angle * 57.29578, v.Wheel(0).steer * 57.29578, v.AngularVelocity().y); }
 		// Unwind: steering comes back to (about) centre while the car is still sideways. How fast the car
 		// straightens, ours vs AC, in the same windows.
@@ -246,6 +246,16 @@ int main(int argc, char** argv) {
 		};
 		table("wheel", {0, 0.05, 0.1, 0.2, 0.4, 0.7, 1.01}, 20.0, &FfbPair::steer);   // fraction of lock, drift > 20 deg
 		table("drift deg", {0, 5, 10, 20, 30, 45, 60, 90}, 0.0, &FfbPair::drift);
+		// Optional dump for fitting: DUMP_FFB=<path> writes one row per window end.
+		if (const char* dump = std::getenv("DUMP_FFB")) {
+			FILE* df = std::fopen(dump, "w");
+			if (df) {
+				std::fprintf(df, "torque_nm,ac_ff,drift_deg,steer,our_fslip_deg,our_ff,speed_kmh\n");
+				for (const FfbPair& p : ffb_pairs)
+					std::fprintf(df, "%.4f,%.4f,%.3f,%.4f,%.3f,%.4f,%.2f\n", p.t, p.ff, p.drift, p.steer, p.fslip, p.force, p.speed);
+				std::fclose(df);
+			}
+		}
 	}
 	return 0;
 }

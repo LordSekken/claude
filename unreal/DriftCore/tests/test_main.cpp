@@ -577,8 +577,8 @@ void TestFfbDriftSelfSteer() {
 	CHECK(weakest > 0.25, "pulls into countersteer while sliding: weakest %g", weakest);   // legacy curve FFB (no geometry)
 }
 
-// The wheel force must follow the kingpin torque the same way wherever the rim is: AC's does (ac_replay's
-// wheel table, BDC Miata and RX-7), so nothing may scale it by steering angle unless the switch is on.
+// The wheel force follows the kingpin torque linearly, times AC's measured steering drop past 0.60 of lock
+// (live AC run 2026-12-22: near full countersteer AC sends ~0.27 where a plain linear map gives ~0.42).
 void TestFfbAcrossSteeringRange() {
 	FlatWorld w;
 	Vehicle base = Settled(KinCar(), w);
@@ -589,25 +589,33 @@ void TestFfbAcrossSteeringRange() {
 	base.in.auto_shift = true;
 	base.in.direct_steer = true;
 	Run(4.0, base, w);
-	for (const double steer : {0.02, 0.05, 0.08, 0.1, 0.2, 0.4, 0.7, 1.0}) {
+	for (const double steer : {0.02, 0.05, 0.08, 0.1, 0.2, 0.4, 0.6, 0.7, 1.0}) {
 		double force[2] = {0.0, 0.0};
 		for (int side = 0; side < 2; ++side) {
 			Vehicle v = base;
 			v.in.steer = side == 0 ? steer : -steer;
-			Vehicle shaped = v;
-			shaped.ffb_steer_shape = true;
 			Run(0.5, v, w);
-			Run(0.5, shaped, w);
-			// AC/ACC: force is linear in the column torque, times the gain, clipped at 100 %.
+			// AC: force is linear in the column torque, times the gain, clipped at 100 %, then the measured
+			// drop from steer_fall_start (0.60) to full lock (1 - steer_fall = 0.30x).
 			const double x = v.ffb.gain * v.SteerTorque() / v.ffb_torque_ref;
-			const double expected = Clamp(x, -1.0, 1.0);
+			const double drop = Clamp((steer - v.ffb.steer_fall_start) / (1.0 - v.ffb.steer_fall_start), 0.0, 1.0);
+			const double expected = Clamp(x, -1.0, 1.0) * (1.0 - v.ffb.steer_fall * drop);
 			force[side] = v.FfbForce();
-			CHECK(std::fabs(force[side] - expected) < 0.01, "steer %+.2f: force %.3f, column torque says %.3f", v.in.steer, force[side], expected);
-			const double scale = Clamp(0.25 + 1.85 * steer, 0.3, 1.0);
-			CHECK(std::fabs(shaped.FfbForce() - expected * scale) < 0.01, "switch on, steer %+.2f: %.3f, want %.3f", v.in.steer, shaped.FfbForce(), expected * scale);
+			CHECK(std::fabs(force[side] - expected) < 0.01, "steer %+.2f: force %.3f, column torque shape says %.3f", v.in.steer, force[side], expected);
 		}
 		CHECK(std::fabs(force[0] + force[1]) < 0.02, "steer %.2f: left and right mirror: %.3f %.3f", steer, force[0], force[1]);
 		CHECK(steer > 0.2 || std::fabs(force[0]) > 0.02, "steer %.2f: force reaches the rim near centre: %.3f", steer, force[0]);
+	}
+	// Full lock carries ~1/5 of the force the same torque gives at 0.4 of lock (measured AC drop).
+	{
+		Vehicle a = base, b = base;
+		a.in.steer = 0.4;
+		b.in.steer = 1.0;
+		Run(0.5, a, w);
+		Run(0.5, b, w);
+		const double ra = std::fabs(a.FfbForce()) / std::fmax(1e-6, std::fabs(a.ffb.gain * a.SteerTorque() / a.ffb_torque_ref));
+		const double rb = std::fabs(b.FfbForce()) / std::fmax(1e-6, std::fabs(b.ffb.gain * b.SteerTorque() / b.ffb_torque_ref));
+		CHECK(std::fabs(ra - 1.0) < 0.02 && std::fabs(rb - 0.30) < 0.02, "steer drop: scale %.2f at 0.4 lock, %.2f at full lock", ra, rb);
 	}
 }
 
@@ -1543,13 +1551,17 @@ void TestFfbAcAccSettings() {
 	// AC / ACC force chain in DriftCore: same setting names and ranges, defaults for the G920.
 	{
 		Vehicle v(TestCar());
-		CHECK(std::fabs(v.ffb.gain - 0.90) < 1e-9 && std::fabs(v.ffb.min_force - 0.13) < 1e-9, "defaults gain %.2f min force %.2f", v.ffb.gain, v.ffb.min_force);
-		CHECK(std::fabs(v.ffb.dynamic_damping - 0.52) < 1e-9 && std::fabs(v.ffb.filter - 0.04) < 1e-9, "defaults damping %.2f filter %.2f",
-		      v.ffb.dynamic_damping, v.ffb.filter);
-		CHECK(std::fabs(v.ffb.kerb_effects - 0.20) < 1e-9 && std::fabs(v.ffb.slip_effects - 0.09) < 1e-9, "defaults kerb %.2f slip %.2f",
-		      v.ffb.kerb_effects, v.ffb.slip_effects);
-		CHECK(std::fabs(v.ffb.low_speed_kmh - 3.0) < 1e-9 && std::fabs(v.ffb.low_speed_min - 0.24) < 1e-9 && v.ffb.gamma == 1.0 && v.ffb.abs_effects == 0.0,
+		// Defaults = owner's OG AC: gain 0.90, no min-force floor (AC MIN_FF 0), gyro off, filter 4 %,
+		// road/kerb/slip/ABS 0.5/0.2/0.09/0.21, torque ref 99 N m at gain 0.9 (= AC T/110), steer drop 0.8 past 0.6.
+		CHECK(std::fabs(v.ffb.gain - 0.90) < 1e-9 && v.ffb.min_force == 0.0 && v.ffb.dynamic_damping == 0.0, "defaults gain %.2f min force %.2f damping %.2f",
+		      v.ffb.gain, v.ffb.min_force, v.ffb.dynamic_damping);
+		CHECK(std::fabs(v.ffb.filter - 0.04) < 1e-9 && std::fabs(v.ffb_torque_ref - 99.0) < 1e-9, "defaults filter %.2f ref %.0f N m", v.ffb.filter, v.ffb_torque_ref);
+		CHECK(std::fabs(v.ffb.kerb_effects - 0.20) < 1e-9 && std::fabs(v.ffb.slip_effects - 0.09) < 1e-9 && std::fabs(v.ffb.abs_effects - 0.21) < 1e-9,
+		      "defaults kerb %.2f slip %.2f abs %.2f", v.ffb.kerb_effects, v.ffb.slip_effects, v.ffb.abs_effects);
+		CHECK(std::fabs(v.ffb.low_speed_kmh - 3.0) < 1e-9 && std::fabs(v.ffb.low_speed_min - 0.24) < 1e-9 && v.ffb.gamma == 1.0,
 		      "defaults low speed %.0f km/h x%.2f, gamma %.1f", v.ffb.low_speed_kmh, v.ffb.low_speed_min, v.ffb.gamma);
+		CHECK(std::fabs(v.ffb.steer_fall - 0.70) < 1e-9 && std::fabs(v.ffb.steer_fall_start - 0.60) < 1e-9, "defaults steer drop %.2f past %.2f lock",
+		      v.ffb.steer_fall, v.ffb.steer_fall_start);
 	}
 	FlatWorld w;
 	auto base = [](Vehicle& v) {
@@ -1581,19 +1593,25 @@ void TestFfbAcAccSettings() {
 	const double want_lin = vb.ffb.gain * vb.SteerTorque() / vb.ffb_torque_ref;
 	CHECK(std::fabs(vb.FfbForce() - Clamp(want_lin, -1.0, 1.0)) < 0.01, "force linear in column torque: %.3f vs %.3f", vb.FfbForce(), want_lin);
 	std::printf("  ffb: torque %.2f N m -> force %.3f (gain %.2f, ref %.0f N m)\n", vb.SteerTorque(), vb.FfbForce(), vb.ffb.gain, vb.ffb_torque_ref);
-	// Minimum-force floor (ACC min force / AC MIN_FF): a tiny torque still reaches the rim.
+	// With the AC default (min force 0) a tiny torque gives a tiny force; setting a floor lifts it (ACC style).
 	{
-		Vehicle v = Settled(KinCar(), w);
-		base(v);
-		v.ffb.gain = 0.90;
-		v.ffb.min_force = 0.13;
-		v.in.direct_steer = true;
-		v.in.throttle = 0.5;
-		v.in.auto_shift = true;
-		Run(4.0, v, w);
-		v.in.steer = 0.004;
-		Run(1.0, v, w);
-		CHECK(std::fabs(std::fabs(v.FfbForce()) - 0.13) < 0.005, "min-force floor: %.3f (want 0.13)", v.FfbForce());
+		auto tiny = [&](double min_force) {
+			Vehicle v = Settled(KinCar(), w);
+			base(v);
+			v.ffb.gain = 0.90;
+			v.ffb.min_force = min_force;
+			v.in.direct_steer = true;
+			v.in.throttle = 0.5;
+			v.in.auto_shift = true;
+			Run(4.0, v, w);
+			v.in.steer = 0.004;
+			Run(1.0, v, w);
+			return std::fabs(v.FfbForce());
+		};
+		const double ac_style = tiny(0.0), floored = tiny(0.13);
+		std::printf("  small steer force: min force 0 -> %.3f, 0.13 -> %.3f\n", ac_style, floored);
+		CHECK(ac_style < 0.05, "no floor (AC MIN_FF 0): small force stays small: %.3f", ac_style);
+		CHECK(std::fabs(floored - 0.13) < 0.005, "min-force floor 0.13 lifts it: %.3f", floored);
 	}
 	// LUT post-process (AC ff_post_process.ini, g920.lut format): |x| -> value, sign kept.
 	{
