@@ -116,6 +116,17 @@ strings `KerbFFVibrationsGain`, `forceFeedbackIntervalSteps`, `ForceFeedbackGain
   gyroGainFF, ffRoadEffect, gyroGainTyres, rainRRMult, curbPressureLossMult. Strings exist for
   per-wheel FFB gains/damping/road/min-force (`WheelForceFeedbackGain`, `WheelDynamicDamping`,
   `WheelRoadEffects`, `WheelMinimumForceFeedback`).
+- Track state vs physics grip (pass 3): the physics grip path has a per-contact wet/rubber-like
+  scalar. `Tyre::step 0x1434945b0` computes `L = FUN_143476320(settings, *(.)) *
+  (1 + 0.5 * Perlin(x*0.1, z*0.1))` plus a per-vertex puddle term; `FUN_143476320` ramps with
+  `|v|` from 1.5 to `settings+0xc0`, lerps between `settings+0xbc` and `settings+0xc4`, and
+  multiplies by `settings+0x214`. `L` then selects per surface record
+  `grip = lerp(dry(+0x28), wet(+0x30), L^exp(+0x38))` in `Tyre::addTyreForcesV10 0x143490be0`.
+  The track-state fields serialized by `FUN_1434ff6e0` / `FUN_143505450` (`rubberLevel`,
+  `wetDryLineLevel`, `marblesLevel`, `puddlesLevel`) still feed the road shader only; no proven
+  write from that track state into `settings+0xbc/0xc0/0xc4` was found. Is the
+  `car+0x601c[wheel]` input (`Car::postStep` copies it from `car+0x6300`) the rubber/wet line
+  value? The writer of `car+0x6300` is not located, so the link is **not proven**.
 
 What matters for our feel:
 - Large: tyre shape exponent 1.3 vs AC 3 (peak and post-peak falloff change the aligning-torque

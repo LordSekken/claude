@@ -184,11 +184,11 @@ Solver steps, in order:
    `F = Fc * pow(m, [9]) * D / state[0x10]`. `Fy = lat / m * F`, `Fx = lon / m * F`.
 
 So the solver is a peak-friction times slip-shape model over combined slip, with a
-speed-dependent grip ramp and an exponent. The 11 slots are the tail of the tyre state
-selected by the compound; the link from a MATERIAL field (`friction`, `dynamicFrictionMax`,
-`dynamicFrictionSpeed`) to one specific slot is **not proven** (the compound setter
-`FUN_140743780` writes the slots from compound parameters; the material feeds the compound
-choice through `tyre_code`).
+speed-dependent grip ramp and an exponent. The 11 slots are the tail of a 14-float tyre-model
+parameter block stored in packed form at `wheel+0x324..+0x358`. Pass 3 decoded the block and
+the blend that fills it (section 12). The block comes from the car tyre controller selected by
+the surface interface; the link from a MATERIAL field (`friction`, `dynamicFrictionMax`,
+`dynamicFrictionSpeed`) to the selection id is **not proven**.
 
 ## 3. Surface parameter table (DR2 data, measured)
 
@@ -414,11 +414,25 @@ Still not proven:
    which solver slot through the compound setter `FUN_140743780` / `FUN_140741f10`.
 3. The consumer of the `slowdown` magnitude (`MECHANICS +0x28`) and its speed ramp fields.
 
-Note on item 2 added 2026-12-23: the surface material does not write solver slots. `FUN_140743780`
-(the compound parameter setter) has one caller, `FUN_140732420`, which reads car setup channel 9
-(compound index). `FUN_140741f10` rebuilds the wheel tyre state from the compound template when
-the wheel's material handle changes (`FUN_1407307f0`); the material handle comes from the world
-raycast hit. So the material only chooses the compound, and the compound data fills the slots.
+Correction on item 2 (pass 3, 2026-12-23): `FUN_140743780` is **not** a compound setter. It
+is the per-wheel surface-condition normaliser (24 selectors). `FUN_140732420` is only a thunk
+to it and has about 14 call sites with different selector numbers, so "setup channel 9" was a
+misread. The wheel tyre-model parameters are packed at `wheel+0x324..+0x358` and are picked by
+an id from the physics-mesh surface interface, not by the XML record. Details in section 12.
+
+Status of the four items after pass 3:
+
+1. `bumpsmagnitude`, `bumpswavelength`, `*_degraded_scale`: parsed into the XML material
+   record; no reader in the wheel, contact, suspension, solver or condition-block code was
+   found. The surface data used by the wheel step comes from the physics-world surface
+   interface (friction and a selection id), not from the XML record. Consumer still not proven
+   (possible place: render, audio or effect-side code).
+2. MATERIAL -> compound -> solver slot: the slot part is proven (section 12, table). The
+   material part is not: the surface interface returns an id and the controller fills the
+   block, but the map from an XML material field to that id is not proven.
+3. `slowdown` (`+0x28`) and its speed ramp fields: no reader found in physics; 101 records
+   carry 20/40 and 11 carry 0/0, but no code applies a slowdown. Unproven.
+4. `wear` fields (`+0x18..+0x20`): parsed, default 0; no reader found. Unproven.
 
 None of these blocks the items implemented above: the degraded scales, the bump values and
 the static-to-dynamic relation are read directly from DR2's data file and loader code.
@@ -435,8 +449,9 @@ decompiled into `C:/Dev/ac_re/decomp_acs` (private), and the game's own
   (`SURFACE_0`, `SURFACE_1`, ... until a section is missing). Keys read: `KEY`, `FRICTION`,
   `DAMPING`, `SIN_HEIGHT`, `SIN_LENGTH`, `VIBRATION_GAIN`, `VIBRATION_LENGTH`, `WAV`,
   `WAV_PITCH`, `DIRT_ADDITIVE`, `BLACK_FLAG_TIME`, `IS_VALID_TRACK`, `IS_PITLANE`. The file has
-  `FF_EFFECT` too, but the loader does not read it. No `GRANULARITY` key is read, so the
-  `granularity` field stays 0 in stock AC.
+  `FF_EFFECT` too, but the loader does not read it. No `GRANULARITY` key is read; the only
+  write to `granularity` is the local initialized to 0, so the field is 0 on every surface
+  (confirmed pass 3: `uStack_60` has one set-to-0 and one store, no key parse).
 - `SurfaceDef` fields (PDB names, copied by value into `TrackAvatar::getSurfaceDescFromMeshName
   0x1401c8300`): `wavString`, `wavPitchSpeed`, `userPointer`, `gripMod` (= FRICTION), `sectorID`,
   `dirtAdditiveK`, `collisionCategory` (default 1), `isValidTrack`, `blackFlagTime`,
@@ -527,6 +542,19 @@ and `TimeAttack::updatePenalties 0x1401be2c0` takes points when more than 2 whee
 - FFB vibrations: `Car::pollControls 0x140274e70` builds them from the per-tyre `surfaceDef`
   fields (`VIBRATION_GAIN` / `VIBRATION_LENGTH` for the curb sawtooth, plus road and slip
   buzz; exact formula in `docs/ffb-ac-acc-dr2.md`). They are added before gain and LUT.
+- `WAV` / `WAV_PITCH` (pass 3): `WAV` loads into `SurfaceDef.wavString` (a 64-wchar string,
+  `0x00..0x7f`; `wavPitchSpeed` is at `+0x80`, `gripMod` at `+0x90`). `Car_getPhysicsState`
+  copies the whole `SurfaceDef` per wheel into `CarPhysicsState.tyreSurfaceDef[4]`.
+  `CarAudioFMOD::updateSurfaces 0x140068450` reads `wavString` and calls `playSurface`
+  (`0x140066700`) to load/start one skid `AudioEvent` per wheel. `CarAudioFMOD::updateSkids
+  0x140067f30` reads the surface grip (`+0x90` = `gripMod`) to set skid volume/pitch.
+  `WAV_PITCH` is stored and copied to the physics state (sound, net, replay), but no
+  decompiled `acs.exe` function reads `wavPitchSpeed`; it is unused in the shipped game
+  (available for mods/CSP). `FF_EFFECT` is not read by any function in `acs.exe`.
+- `granularity` (pass 3): truly dead in stock AC. The loader never reads a key for it, the
+  collision copy (`Track_addSurface 0x140277e50`) copies the 0 value, so the `Tyre::step`
+  noise layers and the old-model `1 - exp(-14s)` special path never run. Only a track that
+  sets the field through code (mod/CSP) would enable them.
 - So AC has three ways a surface changes the wheel: (1) grip multiplier on D (FRICTION +
   track `dynamicGripLevel` + dirt), (2) vertical contact-point dip (`SIN_HEIGHT`) and body
   damping (DAMPING), (3) FFB vibration gain and wavelength (`VIBRATION_GAIN` / `VIBRATION_LENGTH`).
@@ -570,3 +598,97 @@ in this pass):
 
 Not borrowed: AC's `FRICTION` absolute values, `SIN_HEIGHT` numbers for asphalt (0 in stock),
 and the `granularity` path (dead in stock AC).
+
+## 12. Pass 3 (2026-12-23): DR2 material record, tyre-model block, condition state
+
+New DR2 findings (same private decomp, no game run):
+
+### 12.1 XML material record and its readers
+
+- `FUN_140db02d0` builds one record per `MATERIAL` in `MATERIALS_V2`. `FUN_140de7d00`
+  reserves a `0x44`-byte base (`MATERIAL`) rounded up to the 16-byte alignment (`0x50`), then
+  adds the sub-element blocks (each element type has a 0x40-aligned block; `MECHANICS` size
+  `0x34`, registered by `FUN_140db6e50`). `FUN_1409bd0e0` shows the block base plus the
+  per-element offset from the table at `+0x10` (stride `0x30`).
+- Record lookup: by name hash `FUN_140df5f40`, by index `FUN_140df5f90`. Only callers outside
+  the loader: `FUN_1404bd5f0` and `FUN_140b14e00` (effect/audio side: match a material
+  sub-block name to a runtime object) and `FUN_1409bd0e0` (script getter: takes a key pair,
+  resolves the record and calls `FUN_140ec9960`). No wheel, suspension, contact,
+  solver or condition-block function calls either lookup. So the XML `MECHANICS` fields
+  (bumps, degraded scales, slowdown, wear) are not read in the wheel step by direct lookup.
+- The wheel step gets surface data from the physics-world interface at `phys+0x1198`:
+  - Raycast in `FUN_14073a070`: vtable `+0x30` (fallback `+0x28`) casts three rays per wheel
+    (hub, two contact-patch edges) and returns hit point, normal and surface handle. Up to
+    three handles are kept at `wheel+0xb8..+0xc8`.
+  - `FUN_1407307f0` stores the active handle at `wheel+0xb0` and calls the interface to get a
+    small id (`out int[2]`, `0` when the handle is null).
+  - `vtable+8(handle)` returns a runtime surface-def pointer: 4 floats copied to
+    `wheel+0x2a4..+0x2b0`, `+0x10`/`+0x14` used by `FUN_140733d50` for a friction value
+    (stored at `wheel+0x290`), `+0x20` gives the surface id used by `FUN_14073b360`.
+  - `FUN_14073be80` reads the per-wheel slope/normal contact and `FUN_140743680(phys+0x2bd0)`
+    = `phys+0x3018` (condition block, section 1).
+
+### 12.2 `FUN_140743780` is the condition-state normaliser (not a compound setter)
+
+- `FUN_140743780(phys+0x2bd0, selector, wheel)` has 24 selectors (`FUN_1407435c0` gives the
+  count/limit per selector: 4 for 0..9, 3 for 10..11, 1 for 12..0x17; selector 0xe is
+  conditional). Each selector reads one per-wheel input from the car surface-condition state
+  (base `phys+0x2bd0`, i.e. `state-8`), runs `FUN_140743570` (current value against a minimum
+  threshold -> 0..1) and stores the ratcheted state value into the condition block's state
+  area (for example selector 9 -> state `+0x144/+0x148` from input state `+0x60+4w`,
+  selector 6 -> `+0x18c/+0x190`, selector 0 -> `+0x84/+0x88`).
+- `FUN_140732420` is a bare thunk to `FUN_140743780`. Call sites pass selectors 0..0x17 across
+  about 14 functions (`FUN_140741f10` selector 9, `FUN_140b17e40` selector 6, `FUN_140afa180`,
+  `FUN_140b1a9d0`, ...). There is no "setup channel 9".
+
+### 12.3 Tyre-model parameter block (wheel base `phys+0x1480 + w*0x420`)
+
+- Header: 19 fields at `wheel+0x2d8..+0x320`. Model parameters: 14 ints at
+  `wheel+0x324..+0x358`, stored XOR/obfuscated with six constants. Decode helpers
+  `FUN_1407406d0` (scale by factor), `FUN_140740b70` (add two sets), `FUN_1407408c0`
+  (scale header+model), `FUN_140740df0` (add header+model), `FUN_1407401d0` (unpack a blob),
+  `FUN_1407405c0` (copy+scale 33 ints).
+- Model index -> solver slot (constants in `FUN_140760bd0` caller `FUN_140737930`):
+
+| Model idx | Wheel field | Constant | Solver / use |
+|---|---|---|---|
+| 0 | `+0x324` | `-0x6902190b` | `p1[0]` peak mu |
+| 1 | `+0x328` | `-0x63d56f71` | `p1[1]` long slip gain |
+| 2 | `+0x32c` | `0x797c1b51` | `p1[2]` lat slip gain |
+| 3 | `+0x330` | `0x797c1b51` | `p1[3]` peak slip (mph) |
+| 4 | `+0x334` | `-0x272c8bc5` | `p1[9]` exponent |
+| 5 | `+0x338` | `-0x272c8bc5` | `p1[4]` fwd ramp start |
+| 6 | `+0x33c` | `0x797c1b51` | `p1[5]` fwd ramp end |
+| 7 | `+0x340` | `0x797c1b51` | `p1[6]` rev ramp start |
+| 8 | `+0x344` | `-0x272c8bc5` | `p1[7]` rev ramp end |
+| 9 | `+0x348` | `-0x6902190b` | `p1[8]` ramp multiplier |
+| 10 | `+0x34c` | `-0x63d56f71` | heavy-damage multiplier on `p1[1]` |
+| 11 | `+0x350` | `0x797c1b51` | heavy-damage force split speed |
+| 12 | `+0x354` | `-0x272c8bc5` | torque term when `>= 0` |
+| 13 | `+0x358` | `-0x272c8bc5` | `p1[10]` grip-use rate per second |
+
+- Fill and blend:
+  - Base set: when the surface handle changes, `FUN_140741f10` asks the car tyre controller
+    `*(car+0xc08)` vtable `+0x68` for a parameter blob with `(wheel, surface interface id,
+    condition value)`, then `FUN_1407401d0` unpacks it. The base is written to `wheel+0x2d8`
+    when the block is fresh (`wheel+0x2c0+0x14 == 0`); a second copy goes to `wheel+0x35c`.
+  - Per step `FUN_14073fea0(dt, |v|^2)`: `a = clamp(|v|^2 / 8.9408, 0, 1)`;
+    `f = 0.2 ^ ((a * dt) / 0.2)`; calls `FUN_140730d30(wheel, 1 - f)` ->
+    `FUN_1407421d0(wheel+0x2c0, t = 1 - f)` = `(1 - t) * base + t * condition copy`
+    (`FUN_1407408c0` scale, `FUN_1407405c0` copy+scale, `FUN_140740df0` add). So the
+    condition set takes over as the car moves and settles back at low speed.
+  - `FUN_140743770`/`FUN_140743b70` reset the condition state; `FUN_1407424d0` and
+    `FUN_140744c10` update it each frame from the 4 wheel contacts plus 4 body contacts
+    (records at `state+0x210..+0x420`).
+
+### 12.4 Still unproven after pass 3
+
+- Item 1: consumer of the XML bump fields (`bumpsmagnitude`, `bumpswavelength`,
+  `*_degraded_scale`).
+- Item 2: which XML MATERIAL field produces the surface interface id that selects the tyre
+  controller parameter blob.
+- Item 3: consumer of `slowdown` and its speed ramp.
+- Item 4: consumer of the wear fields (`+0x18..+0x20`).
+
+No code change in DriftCore this pass: no new rule was proven for the road feel, and the
+findings above only correct the map of DR2's internals.
