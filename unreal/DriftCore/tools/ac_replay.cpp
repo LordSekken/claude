@@ -82,6 +82,9 @@ int main(int argc, char** argv) {
 	const bool ffb = argc > 5 && std::string(argv[5]) == "ffb";
 	struct FfbPair { double t, ff, drift, steer, fslip, force, speed; };   // t, ff, force in AC's sign, at the window's end
 	std::vector<FfbPair> ffb_pairs;
+	// Front/rear slip comparison: AC-implied slip (same formula as analyze_ac.py) vs our geometric and relaxed slip.
+	struct SlipRow { double drift = 0, steer = 0, speed = 0, ac_f = 0, ac_r = 0, our_f = 0, our_fr = 0, our_r = 0, our_rr = 0, our_wsteer = 0, ac_a = 0, ac_b = 0; };
+	std::vector<SlipRow> slip_rows;
 	// Real time between rows: recorder versions before real timestamps wrote
 	// t = row / 100, but AC only refreshes its shared memory at the frame rate
 	// (~64 Hz on the owner's PC) - estimate it from distance travelled / speed.
@@ -179,6 +182,30 @@ int main(int argc, char** argv) {
 		// |final_ff| > 1 is an AC glitch (spikes up to 35 around contacts and resets).
 		if (ffb && std::fabs(b["final_ff"]) <= 1.0)
 			ffb_pairs.push_back({-v.SteerTorque(), b["final_ff"], std::fabs(ac1), b["steer"], v.Wheel(0).slip_angle * 57.29578, -v.FfbForce(), b["speed_kmh"]});
+		if (std::getenv("SLIP_DUMP")) {
+			// AC-implied axle slip at the window end: a = com_from_front ahead of the CG, b = wheelbase - a behind.
+			const double a_cg = spec.com_from_front, b_cg = spec.wheelbase - spec.com_from_front;
+			// AC signs: steer + = turn direction (same sign as yaw); drift (atan2(vel_x, vel_z)) is opposite to
+			// the turn in a drift (countersteer keeps the wheel in the turn direction). The road-wheel angle is
+			// therefore rw to the turn side, and the physical front slip is drift_at_axle + rw.
+			const double rw = b["steer"] * 450.0 / ratio * 0.0174532925;
+			const double vz = std::fmax(b["vel_z"], 0.5);
+			const double acf = std::atan2(b["vel_x"] + b["yaw_rate"] * a_cg, vz) + rw;
+			const double acr = std::atan2(b["vel_x"] - b["yaw_rate"] * b_cg, vz);
+			// Our contact-patch slips (geometric and relaxed) and the wheel steer from the linkage.
+			auto geo = [](const WheelState& wh) { return std::atan2(wh.v_lat, std::fabs(wh.v_long) > 3.0 ? std::fabs(wh.v_long) : 3.0) * 57.29578; };
+			SlipRow sr;
+			sr.drift = std::fabs(ac1); sr.steer = b["steer"]; sr.speed = b["speed_kmh"];
+			sr.ac_f = acf * 57.29578; sr.ac_r = acr * 57.29578;
+			sr.our_f = geo(v.Wheel(0)); sr.our_fr = v.Wheel(0).slip_angle * 57.29578;
+			sr.our_r = geo(v.Wheel(2)); sr.our_rr = v.Wheel(2).slip_angle * 57.29578;
+			sr.our_wsteer = v.Wheel(0).steer * 57.29578;
+			// Body-frame slip at the front axle point vs at the contact patch (checks the yaw lever arm).
+			const Vec3 fwd = v.Forward(), right = v.Right();
+			const Vec3 pv = v.Velocity() + v.AngularVelocity().Cross(fwd * a_cg + right * 0.0);
+			sr.ac_a = v.Wheel(0).v_lat; sr.ac_b = pv.Dot(right);
+			slip_rows.push_back(sr);
+		}
 		if (std::getenv("FRONT_DEBUG") && std::fabs(ac0) > 25 && std::fabs(a["steer"]) < 0.05 && std::fabs(b["steer"]) < 0.05 && unw_n < 1e9) { static int k = 0; if (k++ < 3) std::printf("dbg drift %.1f ours front v_lat %.2f v_long %.2f slip %.1f deg wheel steer %.2f deg yaw %.2f\n", v.DriftAngleDeg(), v.Wheel(0).v_lat, v.Wheel(0).v_long, v.Wheel(0).slip_angle * 57.29578, v.Wheel(0).steer * 57.29578, v.AngularVelocity().y); }
 		// Unwind: steering comes back to (about) centre while the car is still sideways. How fast the car
 		// straightens, ours vs AC, in the same windows.
@@ -246,6 +273,55 @@ int main(int argc, char** argv) {
 		};
 		table("wheel", {0, 0.05, 0.1, 0.2, 0.4, 0.7, 1.01}, 20.0, &FfbPair::steer);   // fraction of lock, drift > 20 deg
 		table("drift deg", {0, 5, 10, 20, 30, 45, 60, 90}, 0.0, &FfbPair::drift);
+		// Front slip comparison: SLIP_DUMP=<path> writes per-window rows; SLIP_STATS prints band medians.
+		if (!slip_rows.empty() && std::getenv("SLIP_STATS")) {
+			auto median = [](std::vector<double> x) { if (x.empty()) return 0.0; std::sort(x.begin(), x.end()); return x[x.size() / 2]; };
+			auto band = [&](const char* name, double lo, double hi, bool by_steer) {
+				std::printf("%s %5.2f-%-5.2f  n   |AC f|  |our f geo| |our f relax|  |AC r|  |our r geo|  |our r relax|  wheel deg (ours)  steer  drift\n", by_steer ? "steer" : "drift", lo, hi);
+				for (int k = 0; k < 5; ++k) {
+					const double e0 = k == 0 ? lo : (k == 1 ? 0.05 : (k == 2 ? 0.1 : (k == 3 ? 0.2 : 0.4)));
+					const double e1 = k == 0 ? hi : (k == 1 ? 0.1 : (k == 2 ? 0.2 : (k == 3 ? 0.4 : (by_steer ? 1.01 : 0.7))));
+					std::vector<double> af, fg, fr, ar, rg, rr, ws, st, dr;
+					for (const SlipRow& s : slip_rows) {
+						const double key = by_steer ? std::fabs(s.steer) : s.drift;
+						if (by_steer && s.drift < 20.0) continue;
+						if (key < e0 || key >= e1) continue;
+						af.push_back(std::fabs(s.ac_f)); fg.push_back(std::fabs(s.our_f)); fr.push_back(std::fabs(s.our_fr));
+						ar.push_back(std::fabs(s.ac_r)); rg.push_back(std::fabs(s.our_r)); rr.push_back(std::fabs(s.our_rr));
+						ws.push_back(std::fabs(s.our_wsteer)); st.push_back(std::fabs(s.steer)); dr.push_back(s.drift);
+					}
+					if (af.size() < 3) continue;
+					std::printf("              %5.2f-%-5.2f %4d   %5.1f      %5.1f        %5.1f     %5.1f      %5.1f        %5.1f          %5.1f         %4.2f   %4.1f\n", e0, e1,
+						static_cast<int>(af.size()), median(af), median(fg), median(fr), median(ar), median(rg), median(rr), median(ws), median(st), median(dr));
+				}
+			};
+			band("drift", 0, 90, false);
+			band("steer", 0, 1.01, true);
+			// Road-wheel angle from the linkage vs steering input (AC: 450 deg rim / 8.5 = 52.9 deg at full lock).
+			{
+				Vehicle t = base;
+				t.in.direct_steer = true;
+				t.in.steering_assist = 0.0;
+				t.in.steer = 0.0;
+				for (int k = 0; k < 5; ++k) t.Step(1.0 / 480.0, w);
+				std::printf("steer input -> road-wheel angle (ours): ");
+				for (const double s : {0.05, 0.1, 0.2, 0.4, 0.6, 0.8, 1.0}) {
+					t.in.steer = s;
+					for (int k = 0; k < 5; ++k) t.Step(1.0 / 480.0, w);
+					std::printf("%.2f:%.1f(FL %.1f) ", s, s * lock_deg, t.Wheel(0).steer * 57.29578);
+				}
+				std::printf("deg  [AC: %.1f deg at full lock]\n", 450.0 / ratio);
+			}
+		}
+		if (const char* sd = std::getenv("SLIP_DUMP")) {
+			FILE* sf = std::fopen(sd, "w");
+			if (sf) {
+				std::fprintf(sf, "drift_deg,steer,speed_kmh,ac_f,ac_r,our_f_geo,our_f_relax,our_r_geo,our_r_relax,our_wheel_deg,vlat_patch,vlat_axle\n");
+				for (const SlipRow& s : slip_rows)
+					std::fprintf(sf, "%.3f,%.4f,%.2f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f\n", s.drift, s.steer, s.speed, s.ac_f, s.ac_r, s.our_f, s.our_fr, s.our_r, s.our_rr, s.our_wsteer, s.ac_a, s.ac_b);
+				std::fclose(sf);
+			}
+		}
 		// Optional dump for fitting: DUMP_FFB=<path> writes one row per window end.
 		if (const char* dump = std::getenv("DUMP_FFB")) {
 			FILE* df = std::fopen(dump, "w");
