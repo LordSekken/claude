@@ -946,3 +946,142 @@ the contact point (torque `r x F` at `phys+0x340/0x350`).
   `0x294` as an int depth/comparison in the contact visual path, not a float copy field).
 - Callers of the wheel getter `FUN_1407317e0` inside the 236: `FUN_1404bee10`, `FUN_140ad36f0`,
   `FUN_140b0a660`, `FUN_140da94c0`; the last three use thos
+## 16. Pass 6: narrow pass on the three open items
+
+Static analysis only. Private data stays off git: decoded records table in
+`D:/dr2_tmep/tyre_records.tsv` (48 rows, 72 columns), helper scripts in `C:/Dev/ac_re/scratch/dr2/`.
+
+### 16.1 Item 1 - MATERIAL friction consumer: still no force consumer; reader list is closed
+
+Walk backward from the surface database (not by offset scan):
+
+- The wrapper singleton `0x1420209e0` (vtable `0x141400a98`) holds the surface database and
+  the default surface name `"TARM"` at `+0xf4`. Its resolver object `0x1415bb178` (vtable
+  `0x141400a68`) has only lookup helpers: `FUN_140d9fcc0` (hash by name), `FUN_140d9fcf0`
+  (handle -> entry), `FUN_140d9fd20` (reads dword `[entry+0x24]`; this is what the wheel path
+  reads: `tyre_code`), `FUN_140f11700`, `FUN_140d9fd60`, `FUN_140d9fda0`.
+- The surface record (same record for MECHANICS and MATERIAL) is read by only these callers:
+  - `FUN_140df8240` - MATERIAL parser (fills `+8` restitution, `+0xc` friction, `+0x30`
+    `dynamicFrictionMax`, `+0x34` `1/dynamicFrictionSpeed`, `+0x38` colour, `+0x3c/+0x3d` flags).
+  - `FUN_1409bd0e0` / `FUN_140db6cc0` - inheritance copy (copy parent fields, no arithmetic).
+  - `FUN_140db02d0` / `FUN_140db0a80` / `FUN_140db6e50` - registration/loaders.
+  - `FUN_140b14e00` - name list / debug print.
+  - `FUN_1404bd5f0` and `FUN_1404bd420` - surface-node bookkeeping (stores a node pointer
+    at record `+0x38`, copies dwords from lookup `FUN_140baed40` at `+100`); no force.
+  - `FUN_140df5f90` (by index), `FUN_140df5f40` (by hash), `FUN_140df6620` (count) - lookup
+    helpers only.
+- No function in this set turns `+0xc`, `+0x30` or `+0x34` into a force or a velocity. The
+  only proven force rule on the wheel path is still the slowdown force (section 13.3).
+- Verdict: in the shipped binary the three MATERIAL friction numbers are read only by the
+  parser, the inheritance copy and name/debug code. Treat them as dead for vehicle motion.
+
+### 16.2 Item 2 - tmep slot meanings
+
+Table `D:/dr2_tmep/tyre_records.tsv`: `code, group, profile` (curve table index), `p3..p0x14`,
+`p0x15`, 48 block floats `b0_0..b7_5`, and the two 24-float sets `setA24` (= blocks 0..3)
+and `setB24` (= blocks 4..7).
+
+Evaluator `FUN_1410872b0(db, sel, code, w, out)` output -> model slots at `wheel+0x324`
+(decoded by `FUN_1407401d0`; constants from `FUN_140737930`). The solver is
+`FUN_140760bd0` (NOT `140760240`); it reads the model slots as:
+
+```
+use  = min(use + m10 * dt * rate, 1)                  m10 = +0x34c
+m    = |v| / (Fz * dt)   (state +0x30 = Fz)           Fz  = wheel load
+Fc   = min(m^2 * m0 / (peak/2.2369)^2, m0)            m0  = +0x324, peak = m3
+ramp = clamp((v_mph - m4)/(m5 - m4), 0, 1) * (m8-1) + 1   (m4..m7 = ramp mph, m8 = +0x348)
+use  = min(use, ramp)
+F    = Fc * pow(m, m9) * Fz * dt / dt_scale           m9  = +0x334
+Fy   = lat_m / m * F * m2                             m2  = +0x32c
+Fx   = lon_m / m * F * m1                             m1  = +0x328
+```
+
+| wheel slot | model | source in evaluator | proven meaning |
+|---|---|---|---|
+| `+0x324` | m0 | `(Q11*w + Q6*(1-w)) * rec[0x12]` | friction cap in solver (`*param_1`) |
+| `+0x328` | m1 | C[0] (curve table 0 = 1.0 / 1 = 0.667) | longitudinal slip gain |
+| `+0x32c` | m2 | C[1] (0.667 / 0.999) | lateral slip gain |
+| `+0x330` | m3 | bezier(C[2],C[3],C[4]) = 20..22 | peak slip speed, mph |
+| `+0x334` | m4 | C[5] = 0.63 | slip exponent (`pow(m, m9)`) |
+| `+0x338..+0x344` | m5..m8 | C[6..9] = 0, 0, 1.0, 10 | fwd/rev ramp mph (start,mul) |
+| `+0x348` | m9 | C[10] = 0.4 | ramp multiplier |
+| `+0x34c` | m10 | C[11] = 0.1 | grip-use rate (`+0x350/0x354`: damage terms) |
+| `+0x350` | m11 | C[12] = 0.4 | damage-2 split speed |
+| `+0x354` | m12 | C[13] = 0.1 | damage-2 term |
+| `+0x358` | m13 | C[14] = 1.0 | grip-use base |
+
+So the 2x15 "curve tables" are the fixed model profile learned per car class (table index =
+`rec[2]`, 1 or 2): gains, peak slip 20-22 mph, exponent 0.63, ramps, damage and grip-use.
+
+Header outputs `wheel+0x2d8` (h0..h18) are simple products of `rec[k]` with the blended
+factors `f18 = Q7*w + Q1*(1-w)`, `f27 = Q4*w + Q0*(1-w)`, `f26 = Q8*w + Q2*(1-w)`,
+`f13 = Q5*(1-w)`, `f12 = Q6*(1-w)`, `f28 = Q3*(1-w)`, `f19 = Q9*w`, `f20 = Q11*w`,
+`f25 = Q10*w`:
+`h0 = rec[3]*f18`, `h5 = rec[5]*f18`, `h6 = sin(deg(rec[6]))*f26`,
+`h9 = (f25+f28)*rec[0x13]`, `h10 = rec[0x15]`, `h11 = sin(deg(rec[10]))*f26`,
+`h12 = rec[0xb]*f27`, `h15 = (f19+f13)*rec[0xc]`, `h16 = rec[0xd]*f27`; the rest are raw
+`rec[4]`, `rec[7]`, `rec[8]`, `rec[0xe]`, `rec[0xf]`, `rec[0x10]`, `rec[0x11]`.
+Example (TRMD, Tarmac High row, Tarmac Hard compound, w=0.5): h0 = 1.171, h10 = 1.5,
+h12 = 1.44, h5 = 0.435. These sit next to the MATERIAL friction range (`h0` 1.17 tarmac,
+0.41 gravel, 0.31 gravel wet), so h0 is the peak-friction figure, not m0.
+
+8x6-float blocks - proven layout:
+- identical for TRMD/TRMW (tarmac variant), identical for GRSD/GRSW/GVLD/GVLW/SNWL (gravel
+  variant), identical `1.0` for ICET; so blocks encode surface-class shape, not tyre code;
+- `s` (from `A[sel].x` and `rec[0x14]`) blends block `b` with `b+4` (condition low/high);
+- `k = clamp(max(A[sel].x, D[sel].float),0,1)` blends `b` with `b+2` (grip-level/compound);
+- `w` (0..1 per-wheel condition value) then mixes the resulting `Q[0..5]` / `Q[6..11]`
+  into `f18/f26/f27/f13/f12/f28/f19/f20/f25`.
+- No one of the 8 blocks is a "load sensitivity" block. Load enters only in the solver
+  (`state+0x30` = Fz, `m = |v|/(Fz*dt)`) and in the condition row z value
+  (`wheel+0x2d0` = `A[row]+0x14` read by `FUN_141086fc0`, vtable+0x60: 2943 = 300 kg*9.81 for
+  rally rows, 981 = 100 kg*9.81 for CrossKart). Treat the blocks as friction-shape modifiers.
+- `rec[6]` and `rec[10]` are angles in degrees used only as `sin(deg)`: h6 and h11. Their
+  names are not proven (candidates: steering/camber-like correction); in group 0 `rec[10]`
+  is 18.5 for TRMD/ICET and 14.3..24.2 for the rest, `rec[6]` is 0 for TRMD and 0.1..1.0
+  elsewhere.
+- Unresolved: `rec[0x12]` is 0.0 for TRMD/TRMW/ICET. With the solver above that makes m0 = 0
+  and the force zero for dry tarmac. Either those tyres take another group/record path or one
+  of the two offsets is off by one field; do not copy m0 as a peak-mu value until this is closed.
+
+### 16.3 Item 3 - where the 3 selection bytes come from
+
+- `FUN_140742180(wheel+0x2c0, &entry)` is the writer: it stores the 8-byte entry from
+  `*FUN_1407345f0(phys+0x4d0, wheelIndex)` into `wheel+0x2c8` (bytes 0,1,2 = group, condition
+  row, compound) and stores `FUN_141086fc0(db, entry)` (vtable+0x60: reads byte 1 = condition
+  row, returns `A[row]+0x14`, 2943 or 981) at `wheel+0x2d0`.
+- `FUN_140748920(car)` (called from `FUN_140731170` update) loops 4 wheels: sets the selection
+  from the per-wheel setup entry, then calls `FUN_1407307f0(wheel, &0)` (a zero handle ->
+  default tyre params) until the surface raycast fills the real handle.
+- `FUN_1407307f0(wheel, handle_ptr)` reads the surface record through the resolver
+  (`FUN_140d9fd20` -> dword at `[entry+0x24]` = `tyre_code`), then calls
+  `FUN_140741f10(wheel+0x2c0, &tyre_code)`; that calls the evaluator through the controller
+  vtable slot `+0x68` (`FUN_1410872b0`) with `sel = *(wheel+0x2c8)`, `code = tyre_code`,
+  `w = FUN_140732420(car, 9, wheelIndex)` (per-wheel normalised condition, 0..1).
+- `FUN_141087150(db, sel, &code, &cond)` (vtable+0x40) fills the condition byte and compound
+  byte from codes: it matches the compound code against the D table (byte += index+1) and the
+  condition code plus compound category against the A-row table; byte 0 stays from the input.
+- Defaults: `sel==0` or condition byte 0 -> evaluator returns 0; group byte out of 1..6 ->
+  fallback to the compound category; zero tyre code -> `FUN_140741df0` defaults; wrapper
+  default surface name `"TARM"`; MATERIAL default friction 0.4. In the shipped data the
+  compound table maps Tarmac Hard/Medium/Soft to category 0 and Gravel to category 2, which is
+  how a car lands on TRMD vs GRSD: `tyre_code` comes from the surface record the raycast hit,
+  the compound/condition bytes come from the per-wheel setup entry (`phys+0x4d0`).
+- Not traced: the writer of the per-wheel entries at `phys+0x4d0` (the player's tyre setup),
+  so "what the player sets" is still open.
+
+### 16.4 What this means for Oct
+
+- Safe as a ratio reference (relative shape, scaled to DriftCore's own grip):
+  - base peak friction ratios `p3` (group 0): TRMD 1.5, TRMW 0.892, GRSD 0.594, GRSW 0.451,
+    GVLD 0.528, GVLW 0.427, ICET 0.45, SNWL 0.347; wet/dry is ~0.6-0.8 inside one surface;
+  - the slip-curve shape: peak slip 20-22 mph, exponent 0.63, long/lat gain pair
+    (1.0/0.667 dry profile, 0.667/0.999 wet profile), ramp 0..10 mph x1.0 moving to x0.4;
+  - the condition rows' `x` values (Low 0, Mid 0.55, MidHigh 0.8/0.86, High 1.0) as a
+    relative "surface grip level" scale.
+- Do NOT copy: absolute DR2 friction / mu / h0 values (1.17 tarmac, 0.41 gravel), the solver
+  forces, `Fz` (2943/981), `m0` (and `rec[0x12]`, unresolved), damage/grip-use slots
+  `m10..m13`, or the 8x6-float block values - they are DR2's own balance and would move
+  DriftCore's drift numbers if applied.
+- No DriftCore code change this pass: nothing proven here adds a rule that leaves the drift
+  numbers unchanged.
