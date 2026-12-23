@@ -1237,3 +1237,5 @@ h2 = rolling term, h3/h7/h8 = curve factors). Functions that read it:
   1.125..1.290; at w = 0.5 it is 1.208.
 - The m0 warning from section 17 is resolved: m0 is the loose-surface solver cap, not peak mu.
   The grip number for tarmac is h0 = 1.208 and for ice is h0 = 0.450.
+
+See also: `docs/driftcore-vs-dr2-tyre-gap.md` (gap list against DriftCore's tyre model, read-only).
