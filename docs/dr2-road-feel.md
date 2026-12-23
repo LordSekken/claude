@@ -1085,3 +1085,96 @@ h12 = 1.44, h5 = 0.435. These sit next to the MATERIAL friction range (`h0` 1.17
   DriftCore's drift numbers if applied.
 - No DriftCore code change this pass: nothing proven here adds a rule that leaves the drift
   numbers unchanged.
+## 17. Pass 7: the m0 / rec[0x12] question, and the per-wheel selection writer
+
+Static analysis only. Private helpers: `C:/Dev/ac_re/scratch/dr2/tmep_m0.py`, decompiles in
+`C:/Dev/ac_re/decomp_dr2/{phys4,tmep4}`.
+
+### 17.1 m0: no mapping skew; the zero is in the data
+
+Checks done on the shipped `dirtrally2.exe` and `tyre_compounds.tmep`:
+
+1. Blob write (`FUN_1410872b0`): 34 dwords. `d0` = record id (skipped by the decoder), the header
+   is `d1..d19` and the model is `d20..d33`:
+   `d20 = (Q10*w + Q4*(1-w)) * rec[0x12]`, `d21/d22` = curve C[0]/C[1] (slip gains),
+   `d23` = bezier(C[2..4]) (peak slip), `d24..d33` = C[5..14].
+2. Decoder `FUN_1407401d0`: header `out[0..18]` = `d3, d1, d2, d4..d19`; calls
+   `FUN_14073ff50(out + 19, blob + 0x50)` -> model starts at `out[19]` = `d20`.
+   `FUN_140741f10` writes `out[0..32]` to `wheel+0x2d8..wheel+0x358`, so `wheel+0x324` = `out[19]`
+   = `d20`. The multiply constants match as inverses: A(-0x2212eaa3) <-> -0x6902190b,
+   B(0x32e48e6f) <-> -0x63d56f71, C(-0x3891f24f) <-> 0x797c1b51, D(0x13ab44f3) <-> -0x272c8bc5.
+3. Solver `FUN_140760bd0` (called from `FUN_140737930` line 413 with `&local_188`):
+   `fVar5 = *param_1`; `if (*param_1 <= 0.0) return` (forces stay 0); otherwise the peak force is
+   capped at `*param_1`: `Fc = min(m^2 * m0 / (peak/2.2369)^2, m0)`.
+4. Loader `FUN_141087e20` writes `rec[0x12]` from the 16th float of the record, unconditionally for
+   version 10. In the shipped file that float is `0.0` for every group of TRMD, TRMW and ICET, and
+   `0.63 / 0.403 / 0.315 / 0.362 / 0.47` for GRSD / GRSW / GVLD / GVLW / SNWL (group 0).
+5. These codes do reach the evaluator: `surface_materials.json` shows `TRM_` = "TARMAC PHYSICS BASE"
+   with `tyre_code` TRMD, `TRW_` = TRMW, `ICE_` = ICET, `GRAVEL ...` = GRSD/GVLD, and the solver call
+   is not branched by surface in `FUN_140737930` (only by `wheel+0xb0` = surface handle != 0).
+
+So neither skew nor a different call path: `m0 = rec[0x12] * blended block weight` and the weight is
+1.0 at w = 0.5, k = 1. Corrected numbers (group 0, matching condition row and compound, w = 0.5):
+
+| code | rec[0x12] = m0 | h0 (header friction term) |
+|---|---|---|
+| TRMD | 0.000 | 1.208 |
+| TRMW | 0.000 | 0.743 |
+| GRSD | 0.630 | 0.431 |
+| GRSW | 0.403 | 0.327 |
+| GVLD | 0.315 | 0.383 |
+| ICET | 0.000 | 0.450 |
+| SNWL | 0.470 | 0.267 |
+
+Consequence: with the shipped data the tmep solver gives zero force for TRMD, TRMW and ICET wheels
+(`m0 = 0` hits the early return), while it is non-zero for the loose surfaces. The dry/wet tarmac and
+ice force therefore cannot come from `m0`. Header `h0 = f18 * rec[3]` is the friction-like number
+there (1.21 tarmac, 0.45 ice) but `FUN_140737930` does not read `wheel+0x2d8..0x320` (only the model
+at `+0x324..+0x358`). Open: the code that uses the header (or another tmep field) for tarmac/ice
+force. `m0` must not be used as peak mu.
+
+### 17.2 The per-wheel entries at `phys+0x4d0`: writer and inputs
+
+- State block base = `phys+0x4d0`. Its 4 wheel entries are 8-byte qwords at base+`0xc20` (wheel 2),
+  `+0xc28` (wheel 3), `+0xc30` (wheel 0), `+0xc38` (wheel 1); `FUN_1407345f0(base, wheel)` maps
+  wheel -> pointer. The AVTyreDatabase pointer sits at base+`0xc08`.
+- Filled by `FUN_140733e90(dest=base, src=setup+0x18, setup, ...)`, called from
+  `FUN_140734e60` <- `FUN_140734840` <- `FUN_140749c80`. `FUN_140749c80` runs only when the setup
+  object `*(phys+0x1120)` changes (`+0xe8` version field differs from cached `phys+0x4c0`), so the
+  entries are rebuilt on car/tyre setup change, not per frame.
+- How each entry is built:
+  - byte 1 (condition row) = `FUN_141087d20(db, qword_ptr, out)`: compares the per-wheel surface
+    qword at base+`0x4e8/0x4f0/0x520/0x528` against the 13 A-row name hashes; match -> byte1 =
+    row + 1 (A rows = "Rally Tarmac High", "Rally Gravel High", ...).
+  - `FUN_141087080` (vtable+0x48) reads the row back.
+  - `FUN_141087150(db, entry, code, &setup_qword)` (vtable+0x40) fills byte 0 (group) and byte 2
+    (compound): compound = D table match, group = byte from the (surface code, compound category)
+    table at db+`0x90`; byte 1 stays.
+  - `FUN_140742180` then stores the qword in `wheel+0x2c8` and `wheel+0x2d0` = A[row].z (2943 or
+    981 N).
+- Setup input: the car setup object `*(phys+0x1120)`: its fields at `+0x18` (qwords `+0..+0x10`,
+  bytes `+0x18..+0x25`) are copied to base+`0xc10..0xc1c`; `+0xe8` is the change counter. This is
+  the car/tyre setup data, not the surface.
+- It cannot override the surface `tyre_code`: `tyre_code` is read only from the hit surface record
+  (`FUN_1407307f0`: `FUN_140d9fd20` = dword at surface + 0x24, then `FUN_140741f10`). The setup only
+  sets condition row, compound and group bytes. When a wheel has no surface handle yet, `7307f0`
+  passes code 0 -> `FUN_140741df0` defaults.
+
+### 17.3 DriftCore use sheet
+
+Only relative numbers, used as ratios against DriftCore's own base (never as absolute values):
+
+| DR2 proven number | value | where in DriftCore (`include/drift/Tire.h`) |
+|---|---|---|
+| surface grip ratio `p3` (group 0) | TRMD 1.5, TRMW 0.892, GRSD 0.594, GRSW 0.451, GVLD 0.528, GVLW 0.427, ICET 0.45, SNWL 0.347 | scale `mu_lat` / `mu_long` per surface, keeping the car's dry-tarmac value |
+| slip-curve shape | peak slip 20-22 mph, exponent 0.63 | `peak_slip_angle`, `peak_slip_ratio` (peak position) and `tail` (falloff past peak) |
+| long / lat gain pair | dry 1.0 / 0.667; wet 0.667 / 0.999 | ratio `mu_long : mu_lat` (tyre anisotropy) |
+| speed ramp | 0..10 mph, x1.0 moving to x0.4 | shape of the low-speed grip fade (rubber friction `fric_v_peak` / width) |
+| condition row `x` | Low 0, Mid 0.55, MidHigh 0.8 / 0.86, High 1.0 | relative surface grip level scale for track surface tags |
+
+Do not copy: absolute DR2 friction / mu / `h0` values (1.21 tarmac, 0.43 gravel), `m0` (zero for
+tarmac, ice; unresolved path), `Fz` values (2943 / 981 N), solver forces and units, damage/grip-use
+slots `m10..m13`, and the 8x6 block floats. They belong to DR2's own balance and would move
+DriftCore's drift numbers.
+
+No DriftCore code change this pass.
