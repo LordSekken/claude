@@ -424,7 +424,7 @@ to it and has about 14 call sites with different selector numbers, so "setup cha
 misread. The wheel tyre-model parameters are packed at `wheel+0x324..+0x358` and are picked by
 an id from the physics-mesh surface interface, not by the XML record. Details in section 12.
 
-Status of the four items after pass 4 (details in section 13):
+Status of the four items after pass 5 (details in sections 13 and 14):
 
 1. `bumpsmagnitude`, `bumpswavelength`, `*_degraded_scale`: **resolved**. The interface
    resolves the hit to the MATERIAL record's MECHANICS block. `FUN_140733cb0` / `FUN_140733d00`
@@ -436,9 +436,9 @@ Status of the four items after pass 4 (details in section 13):
 2. MATERIAL -> compound -> solver slot: **resolved at the field level**. The selection id is
    `MECHANICS.tyre_code` (`+0x24`, 4 chars) read from the interface handle; `FUN_140741f10`
    passes it to the tyre controller (`car+0xc08` vtable `+0x68`) together with condition value
-   (normaliser selector 9, per-wheel damage byte) and unpacks the 33-int blob. The segment
-   `tyre_code` -> parameters stays inside the encrypted `tyre_compounds.tmep` data (not
-   decoded), but the slot map (section 12.3) is complete.
+   (normaliser selector 9, per-wheel damage byte) and unpacks the 34-int blob. The segment
+   `tyre_code` -> parameters is now decoded: `tyre_compounds.tmep` is a VEF3 stream with 6
+   parameter groups x 8 codes, decoded in section 14. The slot map (section 12.3) is complete.
 3. `slowdown` (`+0x28`) and its speed ramp (`+0x2c`, `+0x30`): **resolved**. `FUN_1407500b0`
    reads them per wheel; `FUN_14074f700` applies a velocity-opposing force at the contact
    point: `strength = clamp((|v| - min) / (max - min), 0, 1) * slowdown`, `F = -strength * mass
@@ -754,7 +754,7 @@ unpacked by `FUN_1407401d0`.
 
 So the surface selection key is `tyre_code` only. The XML `friction`, `dynamicFrictionMax`
 and `dynamicFrictionSpeed` fields are not part of the wheel tyre-block path. The segment
-`tyre_code -> numbers` stays inside the encrypted `tyre_compounds.tmep`.
+`tyre_code -> numbers` is decoded in section 14 (`tyre_compounds.tmep`, VEF3 stream).
 
 ### 13.3 Item 1: bump fields
 
@@ -803,11 +803,146 @@ They are dead in the shipped code.
 
 ### 13.6 Still unproven after pass 4
 
-- Any reader (render/audio/effects) of the smoothed wheel fields `0x294..0x2a0`.
+- Any reader (render/audio/effects) of the smoothed wheel fields `0x294..0x2a0` (pass 5:
+  none found, section 15).
 - The collision/body contact consumer of MATERIAL `friction` / `dynamicFrictionMax` /
-  `dynamicFrictionSpeed` (not the wheel path).
-- The numeric content of `tyre_compounds.tmep` (encrypted).
+  `dynamicFrictionSpeed` (not the wheel path; pass 5 status in section 15).
+- The numeric content of `tyre_compounds.tmep` (decoded in pass 5, section 14).
 
 No DriftCore code change: the new facts (slowdown force, `tyre_code` key, bump-to-FFB
 mapping) do not add a proven rule to DriftCore's road model, and applying a slowdown force
 would change drift numbers.
+
+## 14. Pass 5: tyre_compounds.tmep decoded (proven, works on shipped data)
+
+Static analysis only. Decoder (Python) and the full decoded dump (private, not in git) are in
+`D:/dr2_tmep/tmep_dec.py` and `D:/dr2_tmep/tyre_compounds_decoded.txt`.
+
+### 14.1 Container and cipher
+
+- Source: `game.dat`, NEFS item `cars/tyres/tyre_compounds.tmep` (stored offset 2288,
+  compressed 6144, unpacked 6520). Layer: AES-256-ECB, then raw DEFLATE (wbits = -15).
+- File layout (6520 bytes):
+  - bytes 0..8: `qword * K mod 2^64` with `K = 0xca7c2045ea9cbb99`; the product is
+    `0x02fe017833464556` = `"VEF3"` + word 0x0178 (376) + word 0x02fe (766).
+  - bytes 8..16: not read by the parser.
+  - bytes 16..392: a 376-byte byte area (obfuscated strings, read by `FUN_14075b2c0`).
+  - bytes 392..6520: 766 obfuscated qwords.
+- Word decode (reader `FUN_14075b070` init, `FUN_14075b3b0` / `FUN_14075b120`): state starts
+  at `K`. For each raw qword: if state is even, `state = ~state`; `w = state * raw`;
+  `state = state + 15 + w`; decoded = `~w`. The decoded qword is a nibble varint, low nibble
+  first: bits 0..2 = data, bit 3 = continue flag.
+- Loader: `FUN_141087e20` (`AVTyreDatabase`, RTTI at 0x1415d6744), called from `FUN_1409306e0`
+  <- `FUN_14092ece0`. Evaluator: `FUN_1410872b0` (vtable 0x141468648, ctor `FUN_1410864c0`,
+  object 0xd0 bytes).
+
+### 14.2 Schema (stream version 10)
+
+Version, then `N = 8` codes, `m = 6` groups, `A = 13` condition rows, `B = 0`, `C = 2`
+curve tables, `D = 12` compounds.
+
+Codes (little-endian 4cc): `TRMD` (tarmac dry), `TRMW` (tarmac wet), `GRSD` (gravel dry),
+`GRSW` (gravel wet), `GVLD` (gravel low-grip dry), `GVLW` (gravel low-grip wet), `ICET`
+(ice), `SNWL` (snow).
+
+Condition rows (A, 13): `CrossKart` (id 4, x 0.75, 981), `Rally Gravel` Low/Mid/MidHigh/High
+(id 3, x 0 / 0.55 / 0.8 / 1.0, 2943), `Rally Tarmac` Low/Mid/MidHigh/High (id 10, x 0 / 0.55
+/ 0.86 / 1.0, 2943), `Rallycross` Low/Mid/MidHigh/High (id 4, x 0 / 0.55 / 0.8 / 1.0, 2943).
+Field x is the blend factor used by the evaluator (see 14.4).
+
+Compounds (D, 12): name, int category, float fallback: Gravel Hard (2, 1.0), Medium (2, 0.5),
+Soft (2, 0.0); Rallycross Dry / Intermediate / Wet (3, 0.35); Snow (2, 0.5); Tarmac Hard
+(0, 1.0), Medium (0, 0.5), Soft (0, 0.0); Wet (1, 0.6); Winter (4, 1.0).
+
+Curve tables (C, 2 tables x 15 floats):
+
+| slot | table 0 | table 1 | role seen in evaluator |
+|---|---|---|---|
+| 0 | 1.0 | 0.667 | longitudinal slip gain (model[1]) |
+| 1 | 0.667 | 0.999 | lateral slip gain (model[2]) |
+| 2,3,4 | 20, 21, 22 | 20, 21, 22 | peak-slip curve x points (model[3]) |
+| 5 | 0.63 | 0.63 | model[4] |
+| 6..14 | 0, 0, 1.0, 10, 0.4, 0.1, 0.4, 0.1, 1.0 | same | model[5..13] |
+
+Records: 6 groups x 8 codes, stride 0x118 bytes. Each record: code (4cc), group (0..5),
+curve table index (1 or 2), 18 floats `p3..p0x14`, one float `p0x15`, then 8 blocks x 6
+floats `p0x16..p0x45`. All floats are varint / 1000. Full 48 records are in the private dump.
+
+Base group (group 0) scalar rows (first 18 floats `p3..p0x14`, then `p0x15`):
+
+| code | curve | p3..p7 | p8 | p9..p0x14 | p0x15 |
+|---|---|---|---|---|---|
+| TRMD | 1 | 1.5, 0.8, 0.557, 0, 0 | 0 | 0.01, 18.5, 1.57, 0.26, 1.57, 0.4, 0.3, 0.3, 0, 0 | 1.5 |
+| TRMW | 1 | 0.892, 0.8, 0.331, 0, 0.1 | 0 | 0.01, 16.28, 1.23, 0.228, 1.23, 0.6, 0.3, 0.3, 0, 0 | 1.2 |
+| GRSD | 1 | 0.594, 0.84, 0.11, 0, 1.0 | 0 | 0.021, 24.2, 0.653, 0.44, 0.653, 0.7, 0.345, 0.3, 0.5, 0.63 | 1.2 |
+| GRSW | 1 | 0.451, 0.84, 0, 0, 1.0 | 0 | 0.021, 24.2, 0.496, 0.44, 0.496, 0.7, 0.345, 0.3, 0.5, 0.403 | 1.2 |
+| GVLD | 1 | 0.528, 0.84, 0.088, 0, 1.0 | 0 | 0.021, 17.6, 0.58, 0.32, 0.58, 0.7, 0.345, 0.3, 0.5, 0.315 | 1.2 |
+| GVLW | 1 | 0.427, 0.84, 0.071, 0, 1.0 | 0 | 0.031, 17.6, 0.47, 0.32, 0.47, 0.7, 0.345, 0.3, 0.5, 0.362 | 0.7 |
+| ICET | 2 | 0.45, 1.0, 0, 0, 0 | 1.0 | 0.01, 18.5, 0.45, 0.334, 0.45, 0.8, 0.2, 0.3, 0, 0 | 0.2 |
+| SNWL | 2 | 0.347, 0.84, 0.057, 0, 1.0 | 0.5 | 0.031, 14.3, 0.382, 0.26, 0.382, 0.7, 0.345, 0.3, 0.5, 0.47 | 0.7 |
+
+Group 1..5 hold the same 8 codes with higher first values (dry/worn-like; e.g. GRSD `p3`
+goes 0.594 -> 0.7 -> 0.85 -> 0.935; TRMD/TRMW group 4 uses curve table 2 with `p3` 1.395).
+
+### 14.3 Evaluator `FUN_1410872b0(db, sel, code, w, out)`
+
+- `sel` = 3 bytes, 1-based: byte0 = group (1..6; out of range falls back to the compound
+  category from D), byte1 = condition row A, byte2 = compound D.
+- `code` is matched against the 8 ints (TRMD..SNWL); unknown code returns 0.
+- Output is a 34-dword blob: header `h0..h18` (blob 0..19, with h0..h3 stored permuted:
+  blob[0..3] = h3, h0, h1, h2) and model `m0..m13` (blob[20..33], order kept). The blob ints
+  are float-bits scaled by constants (`FUN_1407401d0` decode, `FUN_1407408c0` encode), so the
+  decoded number is `f32(blob_int * const)`.
+- Blend: `k = clamp(max(A[byte1].x, D[byte2].float), 0, 1)`; `s` = smooth blend between the
+  record's two 24-float sets using `A[byte1].x` and `rec[0x14]`; `P[i] = (1-s)*rec[0x16+i] +
+  s*rec[0x2e+i]` (24 values); `Q[i] = (1-k)*P[i] + k*P[i+12]` (12 values); then `w` blends
+  the two halves into the header and model terms (e.g. `m0 = (Q10*w + Q4*(1-w)) * rec[0x12]`).
+- `m0` carries the peak friction scale, `m1`/`m2` are the two slip gains (curve table 0/1),
+  `m3` is the peak-slip value (curve table 2..4), `m4..m13` are curve table 5..14.
+- `rec[6]` and `rec[10]` enter through `sin(deg(x))` in header terms h6/h11, so they are
+  angle terms. `rec[0x12]`, `rec[0x13]`, `rec[0x14]` scale the friction blend (p3-like
+  peak value, 1/x style value, 0.4..0.75 exponent).
+
+Not proven: the exact names of the remaining record fields (the 8 x 6-float blocks, `p8`,
+which block is load sensitivity, and which angle is camber gain). The slot/field mapping
+above is proven by the evaluator code; the labels stay as field numbers until the solver
+consumer is matched to them.
+
+### 14.4 What this means for DriftCore
+
+The tmep maps DR2's own numbers (TRMD peak 1.5, GRSD 0.594, ICET 0.45, ...). Copying DR2
+absolute values into DriftCore would change the drift numbers, so no DriftCore code change
+comes from this item. The table is a reference for tuning only.
+
+## 15. Pass 5: items 2 and 3 status
+
+### 15.1 MATERIAL friction consumer (item 2): not found yet
+
+Proven so far:
+- `MATERIAL` parser `FUN_140df8240` reads `friction` (+0xc, default 0.4), restitution (+8),
+  `dynamicFrictionMax` (+0x30), `1/dynamicFrictionSpeed` (+0x34), flag bytes +0x3c/+0x3d,
+  colour +0x38.
+- The MATERIAL block is registered in the same surface database as MECHANICS
+  (`FUN_140db02d0` / `FUN_140db0a80`, dispatch via `FUN_1409bd0e0`).
+- Searched and did not find a reader of the MATERIAL block in the physics contact code:
+  the wheel path (`FUN_14073be80`, `FUN_140744c10`, `FUN_1407500b0`, slowdown chain) never
+  reads +0xc/+0x30/+0x34; the two callers of the `surface -> MECHANICS block` helper
+  (`FUN_140dae560`, `FUN_140da3720`) only read MECHANICS fields.
+- Offset scans `min 3 0xc+0x30+0x34+0x8` (6534 functions) and `min 2 0x3c+0x3d+0x34+0x38`
+  (2674 functions) match too many unrelated objects to isolate the consumer by offset.
+
+Open: the body/collision contact handler that turns `friction`, `dynamicFrictionMax` and
+`dynamicFrictionSpeed` into a contact force (function, force point, units, speed ramp).
+The proven slowdown force path is unchanged and still the only proven force rule
+(section 13.3): `F = -clamp((|v|-min)/(max-min),0,1) * slowdown * mass * v_hat` applied at
+the contact point (torque `r x F` at `phys+0x340/0x350`).
+
+### 15.2 Smoothed wheel fields `wheel+0x294..+0x2a0` (item 3): no reader found
+
+- Address scan: `FindByOffsets min 2 0x294+0x298+0x29c+0x2a0` -> 236 functions.
+- Wheel writers: `FUN_140730d30` (raw -> smoothed copies), `FUN_14073a070` (raw 0x2a4.. and
+  depth 0x28c/0x290).
+- Wheel readers among the 236: only `FUN_1404bee10` (takes a wheel via `FUN_1407317e0`, uses
+  `0x294` as an int depth/comparison in the contact visual path, not a float copy field).
+- Callers of the wheel getter `FUN_1407317e0` inside the 236: `FUN_1404bee10`, `FUN_140ad36f0`,
+  `FUN_140b0a660`, `FUN_140da94c0`; the last three use thos
